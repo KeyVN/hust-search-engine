@@ -1,0 +1,38 @@
+# Từ điển viết tắt và đồng nghĩa miền HUST (chuẩn Solr/Lucene, đồng bộ biên từ PyVi)
+# Mọi quy tắc đều viết thường, chuẩn hóa NFC, từ ghép nối bằng '_' theo PyVi.
+
+# Tên trường & viết tắt HUST
+bkhn, hust, đhbkhn, đhbk, đại_học bách_khoa hà_nội, bách_khoa hà_nội
+
+# Các trường / viện / khoa thuộc HUST
+cntt => công_nghệ thông_tin
+soict => công_nghệ thông_tin, truyền_thông
+seee => điện_tử, viễn_thông, tự_động_hóa
+sme => cơ_khí, cơ_điện_tử
+smse => khoa_học vật_liệu, vật_liệu
+scls => hóa_học, khoa_học sự_sống
+fed => kinh_tế, quản_lý
+
+# Viết tắt học vụ, sinh viên, nghiên cứu đặc thù HUST
+sv => sinh_viên
+gv => giảng_viên
+ts => tuyển_sinh
+tsa, đgtd => đánh_giá tư_duy
+hb => học_bổng
+nckh => nghiên_cứu khoa_học
+ctđt => chương_trình đào_tạo
+ctsv => công_tác sinh_viên
+đt => đào_tạo
+khcn => khoa_học công_nghệ
+htqt => hợp_tác quốc_tế
+ktx => ký_túc_xá
+ai => trí_tuệ nhân_tạo
+khmt => khoa_học máy_tính
+ktmt => kỹ_thuật máy_tính
+attt => an_toàn thông_tin
+
+# Đồng nghĩa đối xứng miền giáo dục đại học HUST
+tuyển_sinh, xét tuyển
+khởi_nghiệp, đổi_mới sáng_tạo
+đào_tạo, giảng_dạy
+học_bổng, tài_trợ
