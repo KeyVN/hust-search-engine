@@ -1,0 +1,12 @@
+server:
+  port: ${SEARCH_SERVICE_PORT:8080}
+
+app:
+  internal-api-key: ${INTERNAL_API_KEY:}
+  crawler-nlp:
+    base-url: ${CRAWLER_NLP_BASE_URL:http://localhost:8000}
+    timeout-ms: ${CRAWLER_NLP_TIMEOUT_MS:500}
+  lucene:
+    index-path: ${LUCENE_INDEX_PATH:./data/lucene-index}
+  synonyms:
+    file-path: ${SYNONYMS_FILE_PATH:/shared/synonyms/synonyms.txt}

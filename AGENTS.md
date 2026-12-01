@@ -1,25 +1,25 @@
 # HUST Search Engine
 
-Vertical search engine for `hust.edu.vn` and `*.hust.edu.vn` built with Python (`crawler-nlp`), Apache Tika, PostgreSQL, and Java 21 + Spring Boot + Apache Lucene 10.1.0 (`search-service`).
+Công cụ tìm kiếm chuyên biệt cho `hust.edu.vn` và toàn bộ tên miền con (`*.hust.edu.vn`), xây dựng với Python (`crawler-nlp`), Apache Tika, PostgreSQL và Java 21 + Spring Boot + Apache Lucene 10.1.0 (`search-service`).
 
-## Repository Layout
+## Cấu trúc Repository
 
-- `crawler-nlp/` — Python service (Scrapy, Playwright, PyVi, FastAPI `/tokenize`, Gensim synonym pipeline, APScheduler)
-- `search-service/` — Java 21 + Maven + Spring Boot + Apache Lucene 10.1.0 + static Web UI
-- `evaluation/` — IR evaluation scripts and labeled query/relevance benchmarks (`P@K`, `MRR`, `NDCG`)
-- `docs/adr/` — Architecture Decision Records
-- `GLOSSARY.md` — Canonical domain vocabulary
+- `crawler-nlp/` — Dịch vụ Python (Scrapy, Playwright, PyVi, FastAPI `/tokenize`, pipeline sinh từ điển đồng nghĩa Gensim, APScheduler)
+- `search-service/` — Dịch vụ Java 21 + Maven + Spring Boot + Apache Lucene 10.1.0 + giao diện Web UI tĩnh
+- `evaluation/` — Script đánh giá truy hồi thông tin (IR) và bộ truy vấn/nhãn chuẩn (`P@K`, `Recall@K`, `MRR`, `NDCG`)
+- `docs/adr/` — Hồ sơ Quyết định Kiến trúc (Architecture Decision Records)
+- `GLOSSARY.md` — Bảng thuật ngữ miền chuẩn của dự án
 
 ## Agent skills
 
 ### Issue tracker
 
-Local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+Lưu trữ dưới dạng file Markdown cục bộ tại `.scratch/<feature-slug>/`. Xem chi tiết tại `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
-Default five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+Sử dụng 5 nhãn phân loại chuẩn mặc định (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). Xem chi tiết tại `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
-Single-context repo (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+Repo đơn ngữ cảnh (`GLOSSARY.md` và `docs/adr/` đặt tại thư mục gốc). Xem chi tiết tại `docs/agents/domain.md`.

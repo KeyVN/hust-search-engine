@@ -1,18 +1,18 @@
-# Domain Docs
+# Tài liệu Miền (Domain Docs)
 
-How the engineering skills should consume this repo's domain documentation when exploring the codebase.
+Hướng dẫn cách các skill kỹ thuật đọc và sử dụng tài liệu miền khi khảo sát codebase.
 
-## Before exploring, read these
+## Đọc các tài liệu này trước khi khảo sát
 
-- **`GLOSSARY.md`** at the repo root, or
-- **`GLOSSARY-MAP.md`** at the repo root if it exists: it points at one `GLOSSARY.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
+- **`GLOSSARY.md`** tại thư mục gốc của repo, hoặc
+- **`GLOSSARY-MAP.md`** tại thư mục gốc nếu tồn tại (trỏ tới từng `GLOSSARY.md` theo ngữ cảnh).
+- **`docs/adr/`**: đọc các ADR liên quan đến khu vực sắp chỉnh sửa.
 
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
+Nếu bất kỳ file nào chưa tồn tại, hãy **tiếp tục bình thường mà không báo lỗi**. Skill `/domain-modeling` sẽ tạo chúng khi có thuật ngữ hoặc quyết định kiến trúc cần ghi nhận.
 
-## File structure
+## Cấu trúc thư mục
 
-Single-context repo:
+Repo đơn ngữ cảnh (single-context):
 
 ```text
 /
@@ -24,14 +24,14 @@ Single-context repo:
 └── evaluation/
 ```
 
-## Use the glossary's vocabulary
+## Sử dụng đúng thuật ngữ trong Glossary
 
-When your output names a domain concept (in an issue title, a refactor proposal, a hypothesis, a test name), use the term as defined in `GLOSSARY.md`. Don't drift to synonyms the glossary explicitly avoids.
+Khi đặt tên khái niệm miền (trong tiêu đề issue, đề xuất refactor, giả thuyết, tên test), hãy dùng đúng thuật ngữ đã định nghĩa trong `GLOSSARY.md`. Tránh dùng các từ đồng nghĩa nằm trong danh sách `_Tránh dùng_`.
 
-If the concept you need isn't in the glossary yet, that's a signal: either you're inventing language the project doesn't use (reconsider) or there's a real gap (note it for `/domain-modeling`).
+Nếu một khái niệm cần dùng chưa có trong glossary, hãy cân nhắc xem ta có đang tự đặt tên mới không cần thiết hay đây là khoảng trống thật sự cần bổ sung qua `/domain-modeling`.
 
-## Flag ADR conflicts
+## Cảnh báo khi xung đột với ADR
 
-If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
+Nếu đề xuất hoặc thay đổi mâu thuẫn với một ADR hiện có, phải nêu rõ thay vì âm thầm ghi đè:
 
-> _Contradicts ADR-0001 (hybrid Lucene 10 + PyVi architecture), but worth reopening because…_
+> _Mâu thuẫn với ADR-0001 (kiến trúc lai Lucene 10 + PyVi), nhưng đáng xem xét lại vì…_

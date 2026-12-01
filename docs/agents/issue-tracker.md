@@ -1,30 +1,30 @@
-# Issue tracker: Local Markdown
+# Trình theo dõi tác vụ (Issue Tracker): Markdown cục bộ
 
-Issues and specs for this repo live as markdown files in `.scratch/`.
+Các đặc tả (spec) và tác vụ (issue) của repo này được lưu dưới dạng file Markdown trong thư mục `.scratch/`.
 
-## Conventions
+## Quy ước
 
-- One feature per directory: `.scratch/<feature-slug>/`
-- The spec is `.scratch/<feature-slug>/spec.md`
-- Implementation issues are one file per ticket at `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, numbered from `01`, never a single combined tickets file
-- Triage state is recorded as a `Status:` line near the top of each issue file (see `triage-labels.md` for the role strings)
-- Comments and conversation history append to the bottom of the file under a `## Comments` heading
+- Mỗi tính năng một thư mục riêng: `.scratch/<feature-slug>/`
+- File đặc tả đặt tại: `.scratch/<feature-slug>/spec.md`
+- Mỗi ticket triển khai là một file riêng tại `.scratch/<feature-slug>/issues/<NN>-<slug>.md`, đánh số từ `01` (không gộp nhiều ticket vào chung một file)
+- Trạng thái phân loại (triage) ghi ở dòng `Status:` gần đầu mỗi file issue (xem danh sách nhãn tại `triage-labels.md`)
+- Trao đổi và ghi chú bổ sung được nối vào cuối file dưới mục `## Comments`
 
-## When a skill says "publish to the issue tracker"
+## Khi skill yêu cầu "publish to the issue tracker"
 
-Create a new file under `.scratch/<feature-slug>/` (creating the directory if needed).
+Tạo file mới trong `.scratch/<feature-slug>/` (tự tạo thư mục nếu chưa tồn tại).
 
-## When a skill says "fetch the relevant ticket"
+## Khi skill yêu cầu "fetch the relevant ticket"
 
-Read the file at the referenced path. The user will normally pass the path or the issue number directly.
+Đọc file tại đường dẫn được chỉ định. Người dùng thường cung cấp trực tiếp đường dẫn hoặc số thứ tự ticket.
 
-## Wayfinding operations
+## Quy ước cho Wayfinding
 
-Used by `/wayfinder`. The **map** is a file with one **child** file per ticket.
+Dùng cho `/wayfinder`. **Bản đồ (map)** là một file trung tâm đi kèm các file **con (child)** tương ứng từng ticket.
 
-- **Map**: `.scratch/<effort>/map.md` (the Notes / Decisions-so-far / Fog body).
-- **Child ticket**: `.scratch/<effort>/issues/NN-<slug>.md`, numbered from `01`, with the question in the body. A `Type:` line records the ticket type (`research`/`prototype`/`grilling`/`task`); a `Status:` line records `claimed`/`resolved`.
-- **Blocking**: a `Blocked by: NN, NN` line near the top. A ticket is unblocked when every file it lists is `resolved`.
-- **Frontier**: scan `.scratch/<effort>/issues/` for files that are open, unblocked, and unclaimed; first by number wins.
-- **Claim**: set `Status: claimed` and save before any work.
-- **Resolve**: append the answer under an `## Answer` heading, set `Status: resolved`, then append a context pointer (gist + link) to the map's Decisions-so-far in `map.md`.
+- **Bản đồ (Map)**: `.scratch/<effort>/map.md` (chứa các phần Notes / Decisions-so-far / Fog).
+- **Ticket con (Child ticket)**: `.scratch/<effort>/issues/NN-<slug>.md`, đánh số từ `01`, ghi câu hỏi trong phần nội dung. Dòng `Type:` ghi loại ticket (`research`/`prototype`/`grilling`/`task`); dòng `Status:` ghi `claimed`/`resolved`.
+- **Phụ thuộc (Blocking)**: Dòng `Blocked by: NN, NN` gần đầu file. Một ticket được mở khóa khi toàn bộ các file nó liệt kê đều có trạng thái `resolved`.
+- **Biên xử lý (Frontier)**: Quét `.scratch/<effort>/issues/` để tìm các file đang mở, không bị chặn và chưa ai nhận; ưu tiên số nhỏ nhất trước.
+- **Nhận việc (Claim)**: Đặt `Status: claimed` và lưu lại trước khi bắt đầu làm.
+- **Hoàn tất (Resolve)**: Ghi câu trả lời dưới mục `## Answer`, đặt `Status: resolved`, sau đó thêm tóm tắt ngắn kèm liên kết vào mục Decisions-so-far trong `map.md`.
