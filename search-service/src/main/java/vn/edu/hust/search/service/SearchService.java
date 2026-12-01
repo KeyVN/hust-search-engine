@@ -1,0 +1,324 @@
+package vn.edu.hust.search.service;
+
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.index.StoredFields;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.util.Bits;
+import org.springframework.stereotype.Service;
+import vn.edu.hust.search.client.CrawlerNlpClient;
+import vn.edu.hust.search.dto.FacetsResponse;
+import vn.edu.hust.search.dto.SearchResponse;
+import vn.edu.hust.search.dto.TokenizedQuery;
+import vn.edu.hust.search.lucene.LuceneIndexService;
+import vn.edu.hust.search.lucene.LuceneSchema;
+import vn.edu.hust.search.lucene.VietnameseStopwords;
+
+import java.io.IOException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Core search service implementing multi-field BM25 ranking, diacritic-free fallback,
+ * metadata filtering, pagination, facet aggregation, and snippet highlighting.
+ */
+@Service
+public class SearchService {
+
+    private static final float BOOST_TITLE = 3.0f;
+    private static final float BOOST_CONTENT = 1.0f;
+    private static final float BOOST_TITLE_ASCII = 1.2f;
+    private static final float BOOST_CONTENT_ASCII = 0.4f;
+
+    private final LuceneIndexService indexService;
+    private final CrawlerNlpClient crawlerNlpClient;
+    private final SnippetHighlighter snippetHighlighter;
+
+    public SearchService(
+            LuceneIndexService indexService,
+            CrawlerNlpClient crawlerNlpClient,
+            SnippetHighlighter snippetHighlighter
+    ) {
+        this.indexService = indexService;
+        this.crawlerNlpClient = crawlerNlpClient;
+        this.snippetHighlighter = snippetHighlighter;
+    }
+
+    public SearchResponse search(
+            String q,
+            String subdomain,
+            String docType,
+            String fromDate,
+            String toDate,
+            int page,
+            int size,
+            boolean useSynonyms,
+            boolean usePrf,
+            int prfK,
+            int prfM,
+            boolean debug
+    ) {
+        long startNanos = System.nanoTime();
+        int safePage = Math.max(0, page);
+        int safeSize = Math.max(1, Math.min(50, size));
+
+        TokenizedQuery tokenized = crawlerNlpClient.tokenize(q);
+        List<String> queryTokens = filterStopwordsOrKeep(tokenized.tokens());
+        List<String> asciiTokens = filterStopwordsOrKeep(tokenized.asciiTokens());
+
+        List<String> expandedSynonyms = List.of();
+        List<String> prfTerms = List.of();
+
+        Query baseTextQuery = buildMultiFieldQuery(queryTokens, asciiTokens);
+        Query finalQuery = applyFilters(baseTextQuery, subdomain, docType, fromDate, toDate);
+
+        List<String> highlightTerms = collectHighlightTerms(queryTokens, asciiTokens, expandedSynonyms, prfTerms);
+
+        return indexService.executeWithSearcher(searcher -> {
+            int fetchCount = Math.max(1, (safePage + 1) * safeSize);
+            TopDocs topDocs = searcher.search(finalQuery, fetchCount);
+            long totalHits = topDocs.totalHits.value();
+
+            int startIdx = safePage * safeSize;
+            int endIdx = Math.min(topDocs.scoreDocs.length, startIdx + safeSize);
+
+            List<SearchResponse.SearchResultItem> items = new ArrayList<>();
+            StoredFields storedFields = searcher.getIndexReader().storedFields();
+            for (int i = startIdx; i < endIdx; i++) {
+                ScoreDoc scoreDoc = topDocs.scoreDocs[i];
+                Document doc = storedFields.document(scoreDoc.doc);
+                items.add(toResultItem(doc, scoreDoc.score, highlightTerms));
+            }
+
+            long tookMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            SearchResponse.SearchDebugInfo debugInfo = debug
+                    ? new SearchResponse.SearchDebugInfo(
+                    tokenized.segmented(),
+                    tokenized.ascii(),
+                    expandedSynonyms,
+                    prfTerms,
+                    tokenized.fallback()
+            )
+                    : null;
+
+            return new SearchResponse(totalHits, safePage, safeSize, tookMs, items, debugInfo);
+        });
+    }
+
+    public FacetsResponse getFacets() {
+        return indexService.executeWithSearcher(searcher -> {
+            Map<String, Long> subdomainCounts = new HashMap<>();
+            Map<String, Long> docTypeCounts = new HashMap<>();
+
+            for (LeafReaderContext leafContext : searcher.getIndexReader().leaves()) {
+                LeafReader reader = leafContext.reader();
+                Bits liveDocs = reader.getLiveDocs();
+                accumulateSortedDocValues(reader, liveDocs, LuceneSchema.SUBDOMAIN, subdomainCounts);
+                accumulateSortedDocValues(reader, liveDocs, LuceneSchema.DOC_TYPE, docTypeCounts);
+            }
+
+            return new FacetsResponse(
+                    toSortedBuckets(subdomainCounts),
+                    toSortedBuckets(docTypeCounts)
+            );
+        });
+    }
+
+    private void accumulateSortedDocValues(
+            LeafReader reader,
+            Bits liveDocs,
+            String fieldName,
+            Map<String, Long> counts
+    ) throws IOException {
+        SortedDocValues dv = reader.getSortedDocValues(fieldName);
+        if (dv == null) {
+            return;
+        }
+        int docId;
+        while ((docId = dv.nextDoc()) != SortedDocValues.NO_MORE_DOCS) {
+            if (liveDocs != null && !liveDocs.get(docId)) {
+                continue;
+            }
+            String value = dv.lookupOrd(dv.ordValue()).utf8ToString();
+            if (!value.isBlank()) {
+                counts.merge(value, 1L, Long::sum);
+            }
+        }
+    }
+
+    private List<FacetsResponse.FacetBucket> toSortedBuckets(Map<String, Long> counts) {
+        return counts.entrySet().stream()
+                .sorted(Comparator.<Map.Entry<String, Long>>comparingLong(Map.Entry::getValue).reversed()
+                        .thenComparing(Map.Entry::getKey))
+                .map(e -> new FacetsResponse.FacetBucket(e.getKey(), e.getValue()))
+                .toList();
+    }
+
+    protected Query buildMultiFieldQuery(List<String> queryTokens, List<String> asciiTokens) {
+        if (queryTokens.isEmpty() && asciiTokens.isEmpty()) {
+            return new MatchAllDocsQuery();
+        }
+
+        BooleanQuery.Builder root = new BooleanQuery.Builder();
+
+        if (!queryTokens.isEmpty()) {
+            root.add(buildFieldBoostQuery(LuceneSchema.TITLE, queryTokens, BOOST_TITLE), BooleanClause.Occur.SHOULD);
+            root.add(buildFieldBoostQuery(LuceneSchema.CONTENT, queryTokens, BOOST_CONTENT), BooleanClause.Occur.SHOULD);
+        }
+
+        if (!asciiTokens.isEmpty()) {
+            root.add(buildFieldBoostQuery(LuceneSchema.TITLE_ASCII, asciiTokens, BOOST_TITLE_ASCII), BooleanClause.Occur.SHOULD);
+            root.add(buildFieldBoostQuery(LuceneSchema.CONTENT_ASCII, asciiTokens, BOOST_CONTENT_ASCII), BooleanClause.Occur.SHOULD);
+        }
+
+        root.setMinimumNumberShouldMatch(1);
+        return root.build();
+    }
+
+    protected Query buildFieldBoostQuery(String field, List<String> tokens, float boost) {
+        BooleanQuery.Builder fieldQuery = new BooleanQuery.Builder();
+        for (String token : tokens) {
+            if (token != null && !token.isBlank()) {
+                fieldQuery.add(new TermQuery(new Term(field, token.toLowerCase(Locale.ROOT))), BooleanClause.Occur.SHOULD);
+            }
+        }
+        return new BoostQuery(fieldQuery.build(), boost);
+    }
+
+    protected Query applyFilters(Query textQuery, String subdomain, String docType, String fromDate, String toDate) {
+        boolean hasSubdomain = subdomain != null && !subdomain.isBlank();
+        boolean hasDocType = docType != null && !docType.isBlank();
+        Long fromMs = parseDateBound(fromDate, false);
+        Long toMs = parseDateBound(toDate, true);
+        boolean hasDateRange = fromMs != null || toMs != null;
+
+        if (!hasSubdomain && !hasDocType && !hasDateRange) {
+            return textQuery;
+        }
+
+        BooleanQuery.Builder filtered = new BooleanQuery.Builder();
+        filtered.add(textQuery, BooleanClause.Occur.MUST);
+
+        if (hasSubdomain) {
+            filtered.add(
+                    new TermQuery(new Term(LuceneSchema.SUBDOMAIN, subdomain.trim().toLowerCase(Locale.ROOT))),
+                    BooleanClause.Occur.FILTER
+            );
+        }
+        if (hasDocType) {
+            filtered.add(
+                    new TermQuery(new Term(LuceneSchema.DOC_TYPE, docType.trim().toLowerCase(Locale.ROOT))),
+                    BooleanClause.Occur.FILTER
+            );
+        }
+        if (hasDateRange) {
+            long lower = fromMs != null ? fromMs : Long.MIN_VALUE;
+            long upper = toMs != null ? toMs : Long.MAX_VALUE;
+            filtered.add(LongPoint.newRangeQuery(LuceneSchema.PUBLISHED_AT, lower, upper), BooleanClause.Occur.FILTER);
+        }
+
+        return filtered.build();
+    }
+
+    private Long parseDateBound(String raw, boolean endOfDay) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        try {
+            return Long.parseLong(trimmed);
+        } catch (NumberFormatException ignored) {
+            // Try ISO-8601 formats
+        }
+        try {
+            return Instant.parse(trimmed).toEpochMilli();
+        } catch (Exception ignored) {
+            // Try ISO local date YYYY-MM-DD
+        }
+        try {
+            LocalDate date = LocalDate.parse(trimmed);
+            if (endOfDay) {
+                return date.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli() - 1L;
+            }
+            return date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("Invalid date format (expected YYYY-MM-DD, ISO-8601, or epoch ms): " + raw);
+        }
+    }
+
+    private List<String> filterStopwordsOrKeep(List<String> tokens) {
+        if (tokens == null || tokens.isEmpty()) {
+            return List.of();
+        }
+        List<String> filtered = tokens.stream()
+                .filter(t -> t != null && !t.isBlank())
+                .map(t -> t.toLowerCase(Locale.ROOT))
+                .filter(t -> !VietnameseStopwords.isStopword(t))
+                .toList();
+        return filtered.isEmpty()
+                ? tokens.stream().filter(t -> t != null && !t.isBlank()).map(t -> t.toLowerCase(Locale.ROOT)).toList()
+                : filtered;
+    }
+
+    private List<String> collectHighlightTerms(
+            List<String> queryTokens,
+            List<String> asciiTokens,
+            List<String> expandedSynonyms,
+            List<String> prfTerms
+    ) {
+        Set<String> terms = new LinkedHashSet<>();
+        terms.addAll(queryTokens);
+        terms.addAll(asciiTokens);
+        terms.addAll(expandedSynonyms);
+        terms.addAll(prfTerms);
+        return List.copyOf(terms);
+    }
+
+    private SearchResponse.SearchResultItem toResultItem(Document doc, float score, List<String> highlightTerms) {
+        String titleRaw = doc.get(LuceneSchema.TITLE_RAW);
+        String contentRaw = doc.get(LuceneSchema.CONTENT_RAW);
+        String snippet = snippetHighlighter.buildSnippet(contentRaw, highlightTerms);
+
+        return new SearchResponse.SearchResultItem(
+                doc.get(LuceneSchema.DOC_ID),
+                doc.get(LuceneSchema.URL),
+                doc.get(LuceneSchema.SUBDOMAIN),
+                doc.get(LuceneSchema.DOC_TYPE),
+                titleRaw != null ? titleRaw : "",
+                snippet,
+                score,
+                readStoredLong(doc, LuceneSchema.PUBLISHED_AT),
+                readStoredLong(doc, LuceneSchema.CRAWLED_AT),
+                Boolean.parseBoolean(doc.get(LuceneSchema.IS_SCANNED))
+        );
+    }
+
+    private Long readStoredLong(Document doc, String fieldName) {
+        IndexableField field = doc.getField(fieldName);
+        if (field == null || field.numericValue() == null) {
+            return null;
+        }
+        return field.numericValue().longValue();
+    }
+}

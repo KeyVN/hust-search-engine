@@ -15,6 +15,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,6 +64,8 @@ class HealthControllerTest {
         registry.add("app.crawler-nlp.base-url",
                 () -> "http://127.0.0.1:" + stubServer.getAddress().getPort());
         registry.add("app.crawler-nlp.timeout-ms", () -> "300");
+        Path tempIndexDir = Files.createTempDirectory("hust-health-test-index");
+        registry.add("app.lucene.index-path", tempIndexDir::toString);
     }
 
     @AfterAll
