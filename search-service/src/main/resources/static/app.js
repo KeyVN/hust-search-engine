@@ -1,0 +1,938 @@
+(() => {
+  'use strict';
+
+  const DEFAULT_STATE = {
+    q: '',
+    subdomain: '',
+    docType: '',
+    fromDate: '',
+    toDate: '',
+    page: 0,
+    size: 10,
+    useSynonyms: true,
+    usePrf: false,
+    prfK: 5,
+    prfM: 5,
+    debugOpen: false
+  };
+
+  let state = { ...DEFAULT_STATE };
+  let facetsData = { subdomains: [], docTypes: [] };
+  let activeAbortController = null;
+  let lastResponse = null;
+
+  // DOM Elements
+  const el = {
+    brandReset: document.getElementById('brand-reset'),
+    healthDot: document.getElementById('health-dot'),
+    healthStatusText: document.getElementById('health-status-text'),
+    healthDocCount: document.getElementById('health-doc-count'),
+    healthSynonymCount: document.getElementById('health-synonym-count'),
+    healthTokenizerState: document.getElementById('health-tokenizer-state'),
+
+    searchForm: document.getElementById('search-form'),
+    searchInput: document.getElementById('search-input'),
+    clearQueryBtn: document.getElementById('clear-query-btn'),
+    sampleChips: document.querySelectorAll('.sample-chip'),
+
+    presetBtns: document.querySelectorAll('.preset-btn'),
+    toggleSynonyms: document.getElementById('toggle-synonyms'),
+    togglePrf: document.getElementById('toggle-prf'),
+    prfParamsBox: document.getElementById('prf-params-box'),
+    rangePrfK: document.getElementById('range-prf-k'),
+    inputPrfK: document.getElementById('input-prf-k'),
+    rangePrfM: document.getElementById('range-prf-m'),
+    inputPrfM: document.getElementById('input-prf-m'),
+
+    clearFiltersBtn: document.getElementById('clear-filters-btn'),
+    filterSubdomain: document.getElementById('filter-subdomain'),
+    subdomainFacetList: document.getElementById('subdomain-facet-list'),
+    doctypeFacetList: document.getElementById('doctype-facet-list'),
+    filterFromDate: document.getElementById('filter-from-date'),
+    filterToDate: document.getElementById('filter-to-date'),
+
+    resultsToolbar: document.getElementById('results-toolbar'),
+    resultsSummary: document.getElementById('results-summary'),
+    pageSizeSelect: document.getElementById('page-size-select'),
+    toggleDebugBtn: document.getElementById('toggle-debug-btn'),
+    activeFilters: document.getElementById('active-filters'),
+
+    debugPanel: document.getElementById('debug-panel'),
+    closeDebugBtn: document.getElementById('close-debug-btn'),
+    debugFallbackBadge: document.getElementById('debug-fallback-badge'),
+    debugFallbackWarning: document.getElementById('debug-fallback-warning'),
+    debugSegmented: document.getElementById('debug-segmented'),
+    debugAscii: document.getElementById('debug-ascii'),
+    debugSynonyms: document.getElementById('debug-synonyms'),
+    debugPrfTerms: document.getElementById('debug-prf-terms'),
+
+    welcomeState: document.getElementById('welcome-state'),
+    loadingState: document.getElementById('loading-state'),
+    errorState: document.getElementById('error-state'),
+    errorMessage: document.getElementById('error-message'),
+    retrySearchBtn: document.getElementById('retry-search-btn'),
+    emptyState: document.getElementById('empty-state'),
+    emptyMessage: document.getElementById('empty-message'),
+    resultsList: document.getElementById('results-list'),
+    pagination: document.getElementById('pagination')
+  };
+
+  // --- Utilities ---
+
+  function clampInt(val, min, max, fallback) {
+    const parsed = parseInt(val, 10);
+    if (Number.isNaN(parsed)) return fallback;
+    return Math.min(max, Math.max(min, parsed));
+  }
+
+  function parseBool(val, fallback) {
+    if (val === null || val === undefined || val === '') return fallback;
+    const lowered = String(val).toLowerCase();
+    if (lowered === 'true' || lowered === '1') return true;
+    if (lowered === 'false' || lowered === '0') return false;
+    return fallback;
+  }
+
+  function formatNumber(n) {
+    if (typeof n !== 'number' || Number.isNaN(n)) return '0';
+    return n.toLocaleString('vi-VN');
+  }
+
+  function formatDate(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const date = typeof value === 'number' ? new Date(value) : new Date(String(value));
+    if (Number.isNaN(date.getTime())) return null;
+    return date.toLocaleDateString('vi-VN', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric'
+    });
+  }
+
+  function sanitizeUrl(rawUrl) {
+    if (!rawUrl) return '#';
+    try {
+      const parsed = new URL(String(rawUrl), window.location.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.href;
+      }
+    } catch (_) {
+      return '#';
+    }
+    return '#';
+  }
+
+  /**
+   * XSS-safe snippet renderer:
+   * Only allows <mark> and </mark> tags; all other HTML is rendered as literal text nodes.
+   */
+  function buildSafeSnippetFragment(rawSnippet) {
+    const fragment = document.createDocumentFragment();
+    if (!rawSnippet) return fragment;
+
+    const parts = String(rawSnippet).split(/(<\/?mark>)/gi);
+    let inMark = false;
+    let currentMarkEl = null;
+
+    for (const part of parts) {
+      if (!part) continue;
+      const lower = part.toLowerCase();
+      if (lower === '<mark>') {
+        if (!inMark) {
+          inMark = true;
+          currentMarkEl = document.createElement('mark');
+        }
+        continue;
+      }
+      if (lower === '</mark>') {
+        if (inMark && currentMarkEl) {
+          fragment.appendChild(currentMarkEl);
+          currentMarkEl = null;
+          inMark = false;
+        }
+        continue;
+      }
+
+      const textNode = document.createTextNode(part);
+      if (inMark && currentMarkEl) {
+        currentMarkEl.appendChild(textNode);
+      } else {
+        fragment.appendChild(textNode);
+      }
+    }
+
+    if (inMark && currentMarkEl) {
+      fragment.appendChild(currentMarkEl);
+    }
+
+    return fragment;
+  }
+
+  /**
+   * Normalize facet arrays or object maps from /api/facets safely.
+   * Supports [{ value, count }], [{ name, count }], [{ key, count }], [{ label, count }], or { key: count }.
+   */
+  function normalizeFacetEntries(raw) {
+    if (!raw) return [];
+    let list = [];
+    if (Array.isArray(raw)) {
+      list = raw
+        .map((item) => {
+          if (!item || typeof item !== 'object') return null;
+          const val = item.value ?? item.name ?? item.key ?? item.label ?? '';
+          const count = Number(item.count ?? item.docCount ?? 0);
+          if (!val) return null;
+          return { value: String(val), count: Number.isNaN(count) ? 0 : count };
+        })
+        .filter(Boolean);
+    } else if (typeof raw === 'object') {
+      list = Object.entries(raw)
+        .filter(([k]) => Boolean(k))
+        .map(([k, v]) => ({ value: String(k), count: Number(v) || 0 }));
+    }
+    return list.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+  }
+
+  // --- URL State Synchronization ---
+
+  function readStateFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    return {
+      q: (params.get('q') || '').trim(),
+      subdomain: (params.get('subdomain') || '').trim(),
+      docType: (params.get('docType') || '').trim(),
+      fromDate: (params.get('fromDate') || '').trim(),
+      toDate: (params.get('toDate') || '').trim(),
+      page: clampInt(params.get('page'), 0, 10000, DEFAULT_STATE.page),
+      size: clampInt(params.get('size'), 1, 100, DEFAULT_STATE.size),
+      useSynonyms: parseBool(params.get('useSynonyms'), DEFAULT_STATE.useSynonyms),
+      usePrf: parseBool(params.get('usePrf'), DEFAULT_STATE.usePrf),
+      prfK: clampInt(params.get('prfK'), 1, 20, DEFAULT_STATE.prfK),
+      prfM: clampInt(params.get('prfM'), 1, 15, DEFAULT_STATE.prfM),
+      debugOpen: parseBool(params.get('debugOpen'), DEFAULT_STATE.debugOpen)
+    };
+  }
+
+  function syncUrlFromState(replace = false) {
+    const params = new URLSearchParams();
+    if (state.q) params.set('q', state.q);
+    if (state.subdomain) params.set('subdomain', state.subdomain);
+    if (state.docType) params.set('docType', state.docType);
+    if (state.fromDate) params.set('fromDate', state.fromDate);
+    if (state.toDate) params.set('toDate', state.toDate);
+    if (state.page > 0) params.set('page', String(state.page));
+    if (state.size !== DEFAULT_STATE.size) params.set('size', String(state.size));
+    if (state.useSynonyms !== DEFAULT_STATE.useSynonyms) params.set('useSynonyms', String(state.useSynonyms));
+    if (state.usePrf !== DEFAULT_STATE.usePrf) params.set('usePrf', String(state.usePrf));
+    if (state.usePrf && state.prfK !== DEFAULT_STATE.prfK) params.set('prfK', String(state.prfK));
+    if (state.usePrf && state.prfM !== DEFAULT_STATE.prfM) params.set('prfM', String(state.prfM));
+    if (state.debugOpen) params.set('debugOpen', 'true');
+
+    const qs = params.toString();
+    const newUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    if (replace) {
+      window.history.replaceState(null, '', newUrl);
+    } else {
+      window.history.pushState(null, '', newUrl);
+    }
+  }
+
+  function hasActiveFilters() {
+    return Boolean(state.subdomain || state.docType || state.fromDate || state.toDate);
+  }
+
+  function syncControlsFromState() {
+    el.searchInput.value = state.q;
+    el.clearQueryBtn.hidden = !state.q;
+
+    el.toggleSynonyms.checked = state.useSynonyms;
+    el.togglePrf.checked = state.usePrf;
+    el.rangePrfK.value = String(state.prfK);
+    el.inputPrfK.value = String(state.prfK);
+    el.rangePrfM.value = String(state.prfM);
+    el.inputPrfM.value = String(state.prfM);
+    el.prfParamsBox.classList.toggle('disabled', !state.usePrf);
+    el.rangePrfK.disabled = !state.usePrf;
+    el.inputPrfK.disabled = !state.usePrf;
+    el.rangePrfM.disabled = !state.usePrf;
+    el.inputPrfM.disabled = !state.usePrf;
+
+    el.filterSubdomain.value = state.subdomain;
+    el.filterFromDate.value = state.fromDate;
+    el.filterToDate.value = state.toDate;
+    el.clearFiltersBtn.disabled = !hasActiveFilters();
+
+    const sizeStr = String(state.size);
+    if (Array.from(el.pageSizeSelect.options).some((o) => o.value === sizeStr)) {
+      el.pageSizeSelect.value = sizeStr;
+    }
+
+    updatePresetButtons();
+    renderFacetHighlights();
+    renderActiveFilters();
+    updateDebugVisibility();
+  }
+
+  function updatePresetButtons() {
+    const activePreset =
+      !state.useSynonyms && !state.usePrf
+        ? 'baseline'
+        : state.useSynonyms && !state.usePrf
+          ? 'synonym'
+          : !state.useSynonyms && state.usePrf
+            ? 'prf'
+            : 'both';
+
+    el.presetBtns.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.preset === activePreset);
+    });
+  }
+
+  function updateDebugVisibility() {
+    const show = Boolean(state.debugOpen && lastResponse);
+    el.debugPanel.hidden = !show;
+    el.toggleDebugBtn.setAttribute('aria-expanded', String(show));
+    el.toggleDebugBtn.classList.toggle('active', show);
+  }
+
+  // --- API Calls ---
+
+  async function fetchHealth() {
+    try {
+      const res = await fetch('/api/health', { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+
+      const status = String(data.status || 'UNKNOWN').toUpperCase();
+      const isUp = status === 'UP' || status === 'OK';
+      const tokenizerOk = Boolean(data.tokenizerReachable);
+
+      el.healthDot.className = 'status-dot ' + (isUp ? (tokenizerOk ? 'status-ok' : 'status-warn') : 'status-err');
+      el.healthStatusText.textContent = isUp ? 'Sẵn sàng' : status;
+      el.healthDocCount.textContent = formatNumber(Number(data.docCount ?? 0));
+      el.healthSynonymCount.textContent = formatNumber(Number(data.synonymRuleCount ?? 0));
+      el.healthTokenizerState.textContent = tokenizerOk ? 'Kết nối' : 'Dự phòng';
+    } catch (_) {
+      el.healthDot.className = 'status-dot status-err';
+      el.healthStatusText.textContent = 'Mất kết nối';
+      el.healthDocCount.textContent = '--';
+      el.healthSynonymCount.textContent = '--';
+      el.healthTokenizerState.textContent = 'Lỗi';
+    }
+  }
+
+  async function fetchFacets() {
+    try {
+      const res = await fetch('/api/facets', { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+
+      facetsData = {
+        subdomains: normalizeFacetEntries(data.subdomains),
+        docTypes: normalizeFacetEntries(data.docTypes)
+      };
+      renderFacets();
+    } catch (_) {
+      el.doctypeFacetList.innerHTML = '<span class="muted-text">Không tải được bộ lọc</span>';
+    }
+  }
+
+  function buildSearchApiUrl() {
+    const params = new URLSearchParams();
+    params.set('q', state.q);
+    if (state.subdomain) params.set('subdomain', state.subdomain);
+    if (state.docType) params.set('docType', state.docType);
+    if (state.fromDate) params.set('fromDate', state.fromDate);
+    if (state.toDate) params.set('toDate', state.toDate);
+    params.set('page', String(state.page));
+    params.set('size', String(state.size));
+    params.set('useSynonyms', String(state.useSynonyms));
+    params.set('usePrf', String(state.usePrf));
+    params.set('prfK', String(state.prfK));
+    params.set('prfM', String(state.prfM));
+    params.set('debug', 'true');
+    return `/api/search?${params.toString()}`;
+  }
+
+  async function executeSearch({ pushHistory = true } = {}) {
+    syncControlsFromState();
+    syncUrlFromState(!pushHistory);
+
+    if (!state.q && !hasActiveFilters()) {
+      lastResponse = null;
+      showViewState('welcome');
+      return;
+    }
+
+    if (activeAbortController) {
+      activeAbortController.abort();
+    }
+    activeAbortController = new AbortController();
+
+    showViewState('loading');
+
+    try {
+      const res = await fetch(buildSearchApiUrl(), {
+        headers: { Accept: 'application/json' },
+        signal: activeAbortController.signal
+      });
+      if (!res.ok) {
+        let errText = `Máy chủ trả về mã lỗi HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          if (errJson && (errJson.message || errJson.error)) {
+            errText = `${errJson.error || 'Lỗi'}: ${errJson.message || res.status}`;
+          }
+        } catch (_) {
+          // ignore JSON parse error
+        }
+        throw new Error(errText);
+      }
+
+      const data = await res.json();
+      lastResponse = data;
+      renderSearchResponse(data);
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      el.errorMessage.textContent = err && err.message ? err.message : 'Không thể kết nối tới API tìm kiếm.';
+      showViewState('error');
+    }
+  }
+
+  // --- Rendering ---
+
+  function showViewState(mode) {
+    el.welcomeState.hidden = mode !== 'welcome';
+    el.loadingState.hidden = mode !== 'loading';
+    el.errorState.hidden = mode !== 'error';
+    el.emptyState.hidden = mode !== 'empty';
+    el.resultsList.hidden = mode !== 'results';
+    el.pagination.hidden = mode !== 'results';
+
+    const hasQueryContext = mode === 'results' || mode === 'empty';
+    el.resultsToolbar.hidden = !hasQueryContext;
+    if (!hasQueryContext) {
+      el.debugPanel.hidden = true;
+    } else {
+      updateDebugVisibility();
+    }
+  }
+
+  function renderFacets() {
+    // Subdomain <select>
+    const prevValue = state.subdomain;
+    el.filterSubdomain.innerHTML = '';
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = '';
+    defaultOpt.textContent = 'Tất cả tên miền *.hust.edu.vn';
+    el.filterSubdomain.appendChild(defaultOpt);
+
+    facetsData.subdomains.forEach(({ value, count }) => {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = `${value} (${formatNumber(count)})`;
+      el.filterSubdomain.appendChild(opt);
+    });
+
+    if (prevValue && !facetsData.subdomains.some((s) => s.value === prevValue)) {
+      const customOpt = document.createElement('option');
+      customOpt.value = prevValue;
+      customOpt.textContent = prevValue;
+      el.filterSubdomain.appendChild(customOpt);
+    }
+    el.filterSubdomain.value = prevValue;
+
+    // Top subdomains clickable list
+    el.subdomainFacetList.innerHTML = '';
+    facetsData.subdomains.slice(0, 8).forEach(({ value, count }) => {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'facet-item-btn';
+      btn.dataset.subdomain = value;
+      btn.title = value;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'facet-name';
+      nameSpan.textContent = value;
+
+      const countSpan = document.createElement('span');
+      countSpan.className = 'facet-count';
+      countSpan.textContent = formatNumber(count);
+
+      btn.appendChild(nameSpan);
+      btn.appendChild(countSpan);
+      btn.addEventListener('click', () => {
+        state.subdomain = state.subdomain === value ? '' : value;
+        state.page = 0;
+        executeSearch();
+      });
+
+      li.appendChild(btn);
+      el.subdomainFacetList.appendChild(li);
+    });
+
+    // DocType chips
+    el.doctypeFacetList.innerHTML = '';
+    if (facetsData.docTypes.length === 0) {
+      const span = document.createElement('span');
+      span.className = 'muted-text';
+      span.textContent = 'Chưa có dữ liệu loại tệp';
+      el.doctypeFacetList.appendChild(span);
+    } else {
+      facetsData.docTypes.forEach(({ value, count }) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'doctype-chip';
+        btn.dataset.doctype = value;
+
+        const labelText = document.createTextNode(`${value} `);
+        const countSpan = document.createElement('span');
+        countSpan.className = 'chip-count';
+        countSpan.textContent = `(${formatNumber(count)})`;
+
+        btn.appendChild(labelText);
+        btn.appendChild(countSpan);
+        btn.addEventListener('click', () => {
+          state.docType = state.docType === value ? '' : value;
+          state.page = 0;
+          executeSearch();
+        });
+
+        el.doctypeFacetList.appendChild(btn);
+      });
+    }
+
+    renderFacetHighlights();
+  }
+
+  function renderFacetHighlights() {
+    el.subdomainFacetList.querySelectorAll('.facet-item-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.subdomain === state.subdomain);
+    });
+    el.doctypeFacetList.querySelectorAll('.doctype-chip').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.doctype === state.docType);
+    });
+  }
+
+  function renderActiveFilters() {
+    el.activeFilters.innerHTML = '';
+    const tags = [];
+    if (state.subdomain) {
+      tags.push({ label: `Tên miền: ${state.subdomain}`, clear: () => { state.subdomain = ''; } });
+    }
+    if (state.docType) {
+      tags.push({ label: `Loại tệp: ${state.docType.toUpperCase()}`, clear: () => { state.docType = ''; } });
+    }
+    if (state.fromDate) {
+      tags.push({ label: `Từ: ${state.fromDate}`, clear: () => { state.fromDate = ''; } });
+    }
+    if (state.toDate) {
+      tags.push({ label: `Đến: ${state.toDate}`, clear: () => { state.toDate = ''; } });
+    }
+
+    el.activeFilters.hidden = tags.length === 0;
+    tags.forEach((tag) => {
+      const span = document.createElement('span');
+      span.className = 'active-filter-tag';
+      span.appendChild(document.createTextNode(tag.label));
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.setAttribute('aria-label', `Bỏ lọc ${tag.label}`);
+      closeBtn.textContent = '×';
+      closeBtn.addEventListener('click', () => {
+        tag.clear();
+        state.page = 0;
+        executeSearch();
+      });
+
+      span.appendChild(closeBtn);
+      el.activeFilters.appendChild(span);
+    });
+  }
+
+  function renderDebugPanel(debug) {
+    const info = debug || {};
+    const fallback = Boolean(info.tokenizerFallback);
+
+    el.debugFallbackBadge.textContent = fallback ? 'Tokenizer Fallback' : 'PyVi Active';
+    el.debugFallbackBadge.classList.toggle('fallback', fallback);
+    el.debugFallbackWarning.hidden = !fallback;
+
+    el.debugSegmented.textContent = info.segmentedQuery || '—';
+    el.debugAscii.textContent = info.asciiQuery || '—';
+
+    renderTokenList(el.debugSynonyms, info.expandedSynonyms, 'synonym', state.useSynonyms ? 'Không có từ đồng nghĩa khớp' : 'Mở rộng đồng nghĩa đang tắt');
+    renderTokenList(el.debugPrfTerms, info.prfTerms, 'prf', state.usePrf ? 'Không trích xuất được thuật ngữ PRF' : 'PRF đang tắt');
+  }
+
+  function renderTokenList(container, tokens, variant, emptyLabel) {
+    container.innerHTML = '';
+    const list = Array.isArray(tokens) ? tokens.filter(Boolean) : [];
+    if (list.length === 0) {
+      const span = document.createElement('span');
+      span.className = 'debug-empty';
+      span.textContent = emptyLabel;
+      container.appendChild(span);
+      return;
+    }
+    list.forEach((token) => {
+      const chip = document.createElement('span');
+      chip.className = `debug-token ${variant}`;
+      chip.textContent = String(token);
+      container.appendChild(chip);
+    });
+  }
+
+  function renderSearchResponse(data) {
+    const totalHits = Number(data.totalHits ?? 0);
+    const page = Number(data.page ?? state.page);
+    const size = Number(data.size ?? state.size);
+    const tookMs = Number(data.tookMs ?? 0);
+    const items = Array.isArray(data.items) ? data.items : [];
+
+    // Summary
+    el.resultsSummary.innerHTML = '';
+    const strongHits = document.createElement('strong');
+    strongHits.textContent = formatNumber(totalHits);
+    const strongMs = document.createElement('strong');
+    strongMs.textContent = `${formatNumber(tookMs)} ms`;
+    el.resultsSummary.append('Tìm thấy ', strongHits, ' tài liệu trong ', strongMs);
+
+    renderDebugPanel(data.debug);
+
+    if (items.length === 0) {
+      showViewState('empty');
+      return;
+    }
+
+    el.resultsList.innerHTML = '';
+    items.forEach((item) => {
+      el.resultsList.appendChild(buildResultCard(item));
+    });
+
+    renderPagination(totalHits, page, size);
+    showViewState('results');
+  }
+
+  function buildResultCard(item) {
+    const li = document.createElement('li');
+    li.className = 'result-card';
+
+    // Top metadata row
+    const metaTop = document.createElement('div');
+    metaTop.className = 'result-meta-top';
+
+    const badges = document.createElement('div');
+    badges.className = 'result-badges';
+
+    const docType = String(item.docType || 'html').toLowerCase();
+    const docTypeBadge = document.createElement('span');
+    docTypeBadge.className = `badge badge-doctype badge-doctype-${docType.replace(/[^a-z0-9]/g, '')}`;
+    docTypeBadge.textContent = docType.toUpperCase();
+    badges.appendChild(docTypeBadge);
+
+    if (item.subdomain) {
+      const subBadge = document.createElement('span');
+      subBadge.className = 'badge badge-subdomain';
+      subBadge.textContent = String(item.subdomain);
+      badges.appendChild(subBadge);
+    }
+
+    if (item.isScanned) {
+      const scanBadge = document.createElement('span');
+      scanBadge.className = 'badge badge-scanned';
+      scanBadge.title = 'Tài liệu ảnh scan: lập chỉ mục theo tiêu đề, tên tệp và anchor text';
+      scanBadge.textContent = 'Tài liệu ảnh scan';
+      badges.appendChild(scanBadge);
+    }
+
+    metaTop.appendChild(badges);
+
+    if (typeof item.score === 'number' && !Number.isNaN(item.score)) {
+      const scorePill = document.createElement('span');
+      scorePill.className = 'score-pill';
+      scorePill.title = 'Điểm xếp hạng BM25';
+      scorePill.textContent = `BM25: ${item.score.toFixed(3)}`;
+      metaTop.appendChild(scorePill);
+    }
+
+    li.appendChild(metaTop);
+
+    // Title link
+    const safeHref = sanitizeUrl(item.url);
+    const h3 = document.createElement('h3');
+    h3.className = 'result-title';
+    const link = document.createElement('a');
+    link.href = safeHref;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = item.title || item.url || '(Không có tiêu đề)';
+    h3.appendChild(link);
+    li.appendChild(h3);
+
+    // URL display
+    if (item.url) {
+      const urlSpan = document.createElement('span');
+      urlSpan.className = 'result-url';
+      urlSpan.title = String(item.url);
+      urlSpan.textContent = String(item.url);
+      li.appendChild(urlSpan);
+    }
+
+    // XSS-safe highlighted snippet
+    if (item.snippet) {
+      const p = document.createElement('p');
+      p.className = 'result-snippet';
+      p.appendChild(buildSafeSnippetFragment(item.snippet));
+      li.appendChild(p);
+    }
+
+    // Dates footer
+    const pubDate = formatDate(item.publishedAt);
+    const crawlDate = formatDate(item.crawledAt);
+    if (pubDate || crawlDate) {
+      const footer = document.createElement('div');
+      footer.className = 'result-footer';
+      if (pubDate) {
+        const s = document.createElement('span');
+        s.textContent = `Ngày đăng: ${pubDate}`;
+        footer.appendChild(s);
+      }
+      if (crawlDate) {
+        const s = document.createElement('span');
+        s.textContent = `Thu thập: ${crawlDate}`;
+        footer.appendChild(s);
+      }
+      li.appendChild(footer);
+    }
+
+    return li;
+  }
+
+  function renderPagination(totalHits, currentPage, pageSize) {
+    el.pagination.innerHTML = '';
+    const totalPages = Math.ceil(totalHits / Math.max(1, pageSize));
+    if (totalPages <= 1) {
+      el.pagination.hidden = true;
+      return;
+    }
+
+    const addBtn = (label, targetPage, { disabled = false, active = false } = {}) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'page-btn' + (active ? ' active' : '');
+      btn.textContent = label;
+      btn.disabled = disabled;
+      if (!disabled && !active) {
+        btn.addEventListener('click', () => {
+          state.page = targetPage;
+          executeSearch();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+      }
+      el.pagination.appendChild(btn);
+    };
+
+    addBtn('← Trước', currentPage - 1, { disabled: currentPage <= 0 });
+
+    const pagesToShow = new Set([0, totalPages - 1]);
+    for (let i = currentPage - 2; i <= currentPage + 2; i++) {
+      if (i >= 0 && i < totalPages) pagesToShow.add(i);
+    }
+    const sorted = Array.from(pagesToShow).sort((a, b) => a - b);
+
+    let prev = -1;
+    sorted.forEach((p) => {
+      if (prev !== -1 && p - prev > 1) {
+        const ellipsis = document.createElement('span');
+        ellipsis.className = 'page-ellipsis';
+        ellipsis.textContent = '…';
+        el.pagination.appendChild(ellipsis);
+      }
+      addBtn(String(p + 1), p, { active: p === currentPage });
+      prev = p;
+    });
+
+    addBtn('Sau →', currentPage + 1, { disabled: currentPage >= totalPages - 1 });
+    el.pagination.hidden = false;
+  }
+
+  // --- Event Listeners ---
+
+  function bindEvents() {
+    el.brandReset.addEventListener('click', (e) => {
+      e.preventDefault();
+      state = { ...DEFAULT_STATE };
+      executeSearch();
+    });
+
+    el.searchForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      state.q = el.searchInput.value.trim();
+      state.page = 0;
+      executeSearch();
+    });
+
+    el.searchInput.addEventListener('input', () => {
+      el.clearQueryBtn.hidden = !el.searchInput.value;
+    });
+
+    el.clearQueryBtn.addEventListener('click', () => {
+      el.searchInput.value = '';
+      el.clearQueryBtn.hidden = true;
+      state.q = '';
+      state.page = 0;
+      el.searchInput.focus();
+      if (!hasActiveFilters()) {
+        executeSearch();
+      }
+    });
+
+    el.sampleChips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        state.q = chip.dataset.query || '';
+        state.page = 0;
+        executeSearch();
+      });
+    });
+
+    // IR Presets
+    el.presetBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.preset;
+        state.useSynonyms = p === 'synonym' || p === 'both';
+        state.usePrf = p === 'prf' || p === 'both';
+        state.page = 0;
+        if (state.q || hasActiveFilters()) {
+          executeSearch();
+        } else {
+          syncControlsFromState();
+          syncUrlFromState(true);
+        }
+      });
+    });
+
+    el.toggleSynonyms.addEventListener('change', () => {
+      state.useSynonyms = el.toggleSynonyms.checked;
+      state.page = 0;
+      if (state.q || hasActiveFilters()) {
+        executeSearch();
+      } else {
+        syncControlsFromState();
+      }
+    });
+
+    el.togglePrf.addEventListener('change', () => {
+      state.usePrf = el.togglePrf.checked;
+      state.page = 0;
+      if (state.q || hasActiveFilters()) {
+        executeSearch();
+      } else {
+        syncControlsFromState();
+      }
+    });
+
+    const handlePrfKChange = (rawVal) => {
+      state.prfK = clampInt(rawVal, 1, 20, DEFAULT_STATE.prfK);
+      el.rangePrfK.value = String(state.prfK);
+      el.inputPrfK.value = String(state.prfK);
+      state.page = 0;
+      if (state.usePrf && (state.q || hasActiveFilters())) {
+        executeSearch();
+      }
+    };
+
+    const handlePrfMChange = (rawVal) => {
+      state.prfM = clampInt(rawVal, 1, 15, DEFAULT_STATE.prfM);
+      el.rangePrfM.value = String(state.prfM);
+      el.inputPrfM.value = String(state.prfM);
+      state.page = 0;
+      if (state.usePrf && (state.q || hasActiveFilters())) {
+        executeSearch();
+      }
+    };
+
+    el.rangePrfK.addEventListener('change', () => handlePrfKChange(el.rangePrfK.value));
+    el.rangePrfK.addEventListener('input', () => { el.inputPrfK.value = el.rangePrfK.value; });
+    el.inputPrfK.addEventListener('change', () => handlePrfKChange(el.inputPrfK.value));
+
+    el.rangePrfM.addEventListener('change', () => handlePrfMChange(el.rangePrfM.value));
+    el.rangePrfM.addEventListener('input', () => { el.inputPrfM.value = el.rangePrfM.value; });
+    el.inputPrfM.addEventListener('change', () => handlePrfMChange(el.inputPrfM.value));
+
+    // Filters
+    el.filterSubdomain.addEventListener('change', () => {
+      state.subdomain = el.filterSubdomain.value;
+      state.page = 0;
+      executeSearch();
+    });
+
+    el.filterFromDate.addEventListener('change', () => {
+      state.fromDate = el.filterFromDate.value;
+      state.page = 0;
+      executeSearch();
+    });
+
+    el.filterToDate.addEventListener('change', () => {
+      state.toDate = el.filterToDate.value;
+      state.page = 0;
+      executeSearch();
+    });
+
+    el.clearFiltersBtn.addEventListener('click', () => {
+      state.subdomain = '';
+      state.docType = '';
+      state.fromDate = '';
+      state.toDate = '';
+      state.page = 0;
+      executeSearch();
+    });
+
+    el.pageSizeSelect.addEventListener('change', () => {
+      state.size = clampInt(el.pageSizeSelect.value, 1, 100, DEFAULT_STATE.size);
+      state.page = 0;
+      executeSearch();
+    });
+
+    // Query Debug toggle
+    const toggleDebug = () => {
+      state.debugOpen = !state.debugOpen;
+      updateDebugVisibility();
+      syncUrlFromState(true);
+    };
+
+    el.toggleDebugBtn.addEventListener('click', toggleDebug);
+    el.closeDebugBtn.addEventListener('click', () => {
+      state.debugOpen = false;
+      updateDebugVisibility();
+      syncUrlFromState(true);
+    });
+
+    el.retrySearchBtn.addEventListener('click', () => executeSearch({ pushHistory: false }));
+
+    window.addEventListener('popstate', () => {
+      state = readStateFromUrl();
+      executeSearch({ pushHistory: false });
+    });
+  }
+
+  // --- Init ---
+
+  function init() {
+    state = readStateFromUrl();
+    bindEvents();
+    syncControlsFromState();
+    fetchHealth();
+    fetchFacets();
+
+    if (state.q || hasActiveFilters()) {
+      executeSearch({ pushHistory: false });
+    } else {
+      showViewState('welcome');
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();
