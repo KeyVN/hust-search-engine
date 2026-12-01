@@ -25,6 +25,7 @@ import vn.edu.hust.search.dto.TokenizedQuery;
 import vn.edu.hust.search.lucene.LuceneIndexService;
 import vn.edu.hust.search.lucene.LuceneSchema;
 import vn.edu.hust.search.lucene.VietnameseStopwords;
+import vn.edu.hust.search.util.VietnameseTextNormalizer;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -50,19 +51,26 @@ public class SearchService {
     private static final float BOOST_CONTENT = 1.0f;
     private static final float BOOST_TITLE_ASCII = 1.2f;
     private static final float BOOST_CONTENT_ASCII = 0.4f;
+    private static final float BOOST_SYNONYM = 0.5f;
 
     private final LuceneIndexService indexService;
     private final CrawlerNlpClient crawlerNlpClient;
     private final SnippetHighlighter snippetHighlighter;
+    private final SynonymService synonymService;
+    private final PrfService prfService;
 
     public SearchService(
             LuceneIndexService indexService,
             CrawlerNlpClient crawlerNlpClient,
-            SnippetHighlighter snippetHighlighter
+            SnippetHighlighter snippetHighlighter,
+            SynonymService synonymService,
+            PrfService prfService
     ) {
         this.indexService = indexService;
         this.crawlerNlpClient = crawlerNlpClient;
         this.snippetHighlighter = snippetHighlighter;
+        this.synonymService = synonymService;
+        this.prfService = prfService;
     }
 
     public SearchResponse search(
@@ -87,26 +95,56 @@ public class SearchService {
         List<String> queryTokens = filterStopwordsOrKeep(tokenized.tokens());
         List<String> asciiTokens = filterStopwordsOrKeep(tokenized.asciiTokens());
 
-        List<String> expandedSynonyms = List.of();
-        List<String> prfTerms = List.of();
+        List<String> expandedSynonyms = useSynonyms
+                ? synonymService.expandSynonyms(queryTokens)
+                : List.of();
 
-        Query baseTextQuery = buildMultiFieldQuery(queryTokens, asciiTokens);
-        Query finalQuery = applyFilters(baseTextQuery, subdomain, docType, fromDate, toDate);
+        Query baseTextQuery = buildTextQueryWithSynonyms(queryTokens, asciiTokens, expandedSynonyms);
+        Query pass1Query = applyFilters(baseTextQuery, subdomain, docType, fromDate, toDate);
 
-        List<String> highlightTerms = collectHighlightTerms(queryTokens, asciiTokens, expandedSynonyms, prfTerms);
+        boolean runPrf = usePrf && (!queryTokens.isEmpty() || !asciiTokens.isEmpty());
+        int safeK = prfService.clampK(prfK);
+        int safeM = prfService.clampM(prfM);
 
         return indexService.executeWithSearcher(searcher -> {
             int fetchCount = Math.max(1, (safePage + 1) * safeSize);
-            TopDocs topDocs = searcher.search(finalQuery, fetchCount);
-            long totalHits = topDocs.totalHits.value();
+            List<String> prfTerms = List.of();
+            TopDocs finalTopDocs;
+
+            if (runPrf) {
+                TopDocs pass1Docs = searcher.search(pass1Query, safeK);
+                if (pass1Docs.scoreDocs.length > 0) {
+                    prfTerms = prfService.extractExpansionTerms(
+                            searcher.getIndexReader(),
+                            pass1Docs.scoreDocs,
+                            safeK,
+                            safeM,
+                            queryTokens,
+                            asciiTokens,
+                            expandedSynonyms
+                    );
+                }
+                if (!prfTerms.isEmpty()) {
+                    Query pass2TextQuery = appendPrfTerms(baseTextQuery, prfTerms);
+                    Query pass2Query = applyFilters(pass2TextQuery, subdomain, docType, fromDate, toDate);
+                    finalTopDocs = searcher.search(pass2Query, fetchCount);
+                } else {
+                    finalTopDocs = searcher.search(pass1Query, fetchCount);
+                }
+            } else {
+                finalTopDocs = searcher.search(pass1Query, fetchCount);
+            }
+
+            List<String> highlightTerms = collectHighlightTerms(queryTokens, asciiTokens, expandedSynonyms, prfTerms);
+            long totalHits = finalTopDocs.totalHits.value();
 
             int startIdx = safePage * safeSize;
-            int endIdx = Math.min(topDocs.scoreDocs.length, startIdx + safeSize);
+            int endIdx = Math.min(finalTopDocs.scoreDocs.length, startIdx + safeSize);
 
             List<SearchResponse.SearchResultItem> items = new ArrayList<>();
             StoredFields storedFields = searcher.getIndexReader().storedFields();
             for (int i = startIdx; i < endIdx; i++) {
-                ScoreDoc scoreDoc = topDocs.scoreDocs[i];
+                ScoreDoc scoreDoc = finalTopDocs.scoreDocs[i];
                 Document doc = storedFields.document(scoreDoc.doc);
                 items.add(toResultItem(doc, scoreDoc.score, highlightTerms));
             }
@@ -173,6 +211,53 @@ public class SearchService {
                         .thenComparing(Map.Entry::getKey))
                 .map(e -> new FacetsResponse.FacetBucket(e.getKey(), e.getValue()))
                 .toList();
+    }
+
+    protected Query appendPrfTerms(Query baseTextQuery, List<String> prfTerms) {
+        List<String> prfAscii = prfTerms.stream()
+                .map(VietnameseTextNormalizer::stripDiacritics)
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .toList();
+
+        Query prfQuery = new BoostQuery(
+                buildMultiFieldQuery(prfTerms, prfAscii),
+                PrfService.PRF_BETA
+        );
+
+        BooleanQuery.Builder combined = new BooleanQuery.Builder();
+        combined.add(baseTextQuery, BooleanClause.Occur.SHOULD);
+        combined.add(prfQuery, BooleanClause.Occur.SHOULD);
+        combined.setMinimumNumberShouldMatch(1);
+        return combined.build();
+    }
+
+    protected Query buildTextQueryWithSynonyms(
+            List<String> queryTokens,
+            List<String> asciiTokens,
+            List<String> expandedSynonyms
+    ) {
+        Query originalQuery = buildMultiFieldQuery(queryTokens, asciiTokens);
+        if (expandedSynonyms == null || expandedSynonyms.isEmpty()) {
+            return originalQuery;
+        }
+
+        List<String> asciiSynonyms = expandedSynonyms.stream()
+                .map(VietnameseTextNormalizer::stripDiacritics)
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .toList();
+
+        Query synonymQuery = new BoostQuery(
+                buildMultiFieldQuery(expandedSynonyms, asciiSynonyms),
+                BOOST_SYNONYM
+        );
+
+        BooleanQuery.Builder combined = new BooleanQuery.Builder();
+        combined.add(originalQuery, BooleanClause.Occur.SHOULD);
+        combined.add(synonymQuery, BooleanClause.Occur.SHOULD);
+        combined.setMinimumNumberShouldMatch(1);
+        return combined.build();
     }
 
     protected Query buildMultiFieldQuery(List<String> queryTokens, List<String> asciiTokens) {
