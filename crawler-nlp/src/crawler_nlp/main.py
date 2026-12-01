@@ -1,12 +1,9 @@
-import re
-import unicodedata
-
 from fastapi import FastAPI
 from pydantic import BaseModel
 
-_TOKEN_PATTERN = re.compile(r"[\w]+", flags=re.UNICODE)
+from crawler_nlp.nlp import normalize_and_tokenize
 
-app = FastAPI(title="HUST Crawler & NLP Service", version="0.1.0")
+app = FastAPI(title="HUST Crawler & NLP Service", version="0.2.0")
 
 
 class TokenizeRequest(BaseModel):
@@ -21,27 +18,20 @@ class TokenizeResponse(BaseModel):
     ascii_tokens: list[str]
 
 
-def _strip_vietnamese_diacritics(text: str) -> str:
-    # 'đ'/'Đ' does not decompose under Unicode NFD, so map it explicitly first.
-    mapped = text.replace("đ", "d").replace("Đ", "D")
-    nfd = unicodedata.normalize("NFD", mapped)
-    stripped = "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFC", stripped)
-
-
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "UP", "service": "crawler-nlp"}
 
 
 @app.post("/tokenize", response_model=TokenizeResponse)
-def tokenize_stub(request: TokenizeRequest) -> TokenizeResponse:
-    normalized = unicodedata.normalize("NFC", request.text).lower()
-    tokens = _TOKEN_PATTERN.findall(normalized)
-    ascii_tokens = [_strip_vietnamese_diacritics(token) for token in tokens]
+def tokenize(request: TokenizeRequest) -> TokenizeResponse:
+    result = normalize_and_tokenize(
+        request.text,
+        remove_stopwords=request.remove_stopwords,
+    )
     return TokenizeResponse(
-        segmented=" ".join(tokens),
-        ascii=" ".join(ascii_tokens),
-        tokens=tokens,
-        ascii_tokens=ascii_tokens,
+        segmented=result.segmented,
+        ascii=result.ascii,
+        tokens=result.tokens,
+        ascii_tokens=result.ascii_tokens,
     )

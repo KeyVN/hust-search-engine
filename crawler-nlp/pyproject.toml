@@ -4,19 +4,22 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hust-crawler-nlp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Dich vu thu thap du lieu va tach tu tieng Viet cho HUST Search Engine"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
     "uvicorn[standard]>=0.30.0,<1.0.0",
     "pydantic>=2.8.0,<3.0.0",
+    "pyvi>=0.1.1",
+    "gensim>=4.3.3",
+    "psycopg[binary]>=3.2.0",
+    "httpx>=0.27.0",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "httpx>=0.27.0",
 ]
 
 [tool.setuptools.packages.find]
