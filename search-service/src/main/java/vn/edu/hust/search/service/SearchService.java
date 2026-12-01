@@ -25,6 +25,7 @@ import vn.edu.hust.search.dto.TokenizedQuery;
 import vn.edu.hust.search.lucene.LuceneIndexService;
 import vn.edu.hust.search.lucene.LuceneSchema;
 import vn.edu.hust.search.lucene.VietnameseStopwords;
+import vn.edu.hust.search.util.VietnameseTextNormalizer;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -50,19 +51,23 @@ public class SearchService {
     private static final float BOOST_CONTENT = 1.0f;
     private static final float BOOST_TITLE_ASCII = 1.2f;
     private static final float BOOST_CONTENT_ASCII = 0.4f;
+    private static final float BOOST_SYNONYM = 0.5f;
 
     private final LuceneIndexService indexService;
     private final CrawlerNlpClient crawlerNlpClient;
     private final SnippetHighlighter snippetHighlighter;
+    private final SynonymService synonymService;
 
     public SearchService(
             LuceneIndexService indexService,
             CrawlerNlpClient crawlerNlpClient,
-            SnippetHighlighter snippetHighlighter
+            SnippetHighlighter snippetHighlighter,
+            SynonymService synonymService
     ) {
         this.indexService = indexService;
         this.crawlerNlpClient = crawlerNlpClient;
         this.snippetHighlighter = snippetHighlighter;
+        this.synonymService = synonymService;
     }
 
     public SearchResponse search(
@@ -87,10 +92,12 @@ public class SearchService {
         List<String> queryTokens = filterStopwordsOrKeep(tokenized.tokens());
         List<String> asciiTokens = filterStopwordsOrKeep(tokenized.asciiTokens());
 
-        List<String> expandedSynonyms = List.of();
+        List<String> expandedSynonyms = useSynonyms
+                ? synonymService.expandSynonyms(queryTokens)
+                : List.of();
         List<String> prfTerms = List.of();
 
-        Query baseTextQuery = buildMultiFieldQuery(queryTokens, asciiTokens);
+        Query baseTextQuery = buildTextQueryWithSynonyms(queryTokens, asciiTokens, expandedSynonyms);
         Query finalQuery = applyFilters(baseTextQuery, subdomain, docType, fromDate, toDate);
 
         List<String> highlightTerms = collectHighlightTerms(queryTokens, asciiTokens, expandedSynonyms, prfTerms);
@@ -173,6 +180,34 @@ public class SearchService {
                         .thenComparing(Map.Entry::getKey))
                 .map(e -> new FacetsResponse.FacetBucket(e.getKey(), e.getValue()))
                 .toList();
+    }
+
+    protected Query buildTextQueryWithSynonyms(
+            List<String> queryTokens,
+            List<String> asciiTokens,
+            List<String> expandedSynonyms
+    ) {
+        Query originalQuery = buildMultiFieldQuery(queryTokens, asciiTokens);
+        if (expandedSynonyms == null || expandedSynonyms.isEmpty()) {
+            return originalQuery;
+        }
+
+        List<String> asciiSynonyms = expandedSynonyms.stream()
+                .map(VietnameseTextNormalizer::stripDiacritics)
+                .filter(s -> !s.isBlank())
+                .distinct()
+                .toList();
+
+        Query synonymQuery = new BoostQuery(
+                buildMultiFieldQuery(expandedSynonyms, asciiSynonyms),
+                BOOST_SYNONYM
+        );
+
+        BooleanQuery.Builder combined = new BooleanQuery.Builder();
+        combined.add(originalQuery, BooleanClause.Occur.SHOULD);
+        combined.add(synonymQuery, BooleanClause.Occur.SHOULD);
+        combined.setMinimumNumberShouldMatch(1);
+        return combined.build();
     }
 
     protected Query buildMultiFieldQuery(List<String> queryTokens, List<String> asciiTokens) {
