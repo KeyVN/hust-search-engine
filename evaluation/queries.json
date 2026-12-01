@@ -1,0 +1,127 @@
+[
+  {
+    "query_id": "Q01",
+    "query": "học bổng sinh viên Bách khoa",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q02",
+    "query": "tuyển sinh đại học Bách khoa Hà Nội",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q03",
+    "query": "trí tuệ nhân tạo và khoa học dữ liệu",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q04",
+    "query": "nghiên cứu khoa học sinh viên",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q05",
+    "query": "hợp tác doanh nghiệp Nhật Bản",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q06",
+    "query": "đào tạo thạc sĩ tiến sĩ sau đại học",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q07",
+    "query": "hợp tác quốc tế Đại học Bách khoa",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q08",
+    "query": "chương trình đào tạo kỹ sư",
+    "category": "accented"
+  },
+  {
+    "query_id": "Q09",
+    "query": "hoc bong khuyen khich hoc tap sinh vien",
+    "category": "unaccented"
+  },
+  {
+    "query_id": "Q10",
+    "query": "tuyen sinh dai hoc bach khoa",
+    "category": "unaccented"
+  },
+  {
+    "query_id": "Q11",
+    "query": "ky thi danh gia tu duy",
+    "category": "unaccented"
+  },
+  {
+    "query_id": "Q12",
+    "query": "tri tue nhan tao bach khoa",
+    "category": "unaccented"
+  },
+  {
+    "query_id": "Q13",
+    "query": "khoi nghiep doi moi sang tao",
+    "category": "unaccented"
+  },
+  {
+    "query_id": "Q14",
+    "query": "chuyen doi so giao duc dai hoc",
+    "category": "unaccented"
+  },
+  {
+    "query_id": "Q15",
+    "query": "tsa bkhn",
+    "category": "abbreviation"
+  },
+  {
+    "query_id": "Q16",
+    "query": "cntt soict",
+    "category": "abbreviation"
+  },
+  {
+    "query_id": "Q17",
+    "query": "sv hb hust",
+    "category": "abbreviation"
+  },
+  {
+    "query_id": "Q18",
+    "query": "nckh gv bkhn",
+    "category": "abbreviation"
+  },
+  {
+    "query_id": "Q19",
+    "query": "sme cơ khí",
+    "category": "abbreviation"
+  },
+  {
+    "query_id": "Q20",
+    "query": "fed kinh tế quản lý",
+    "category": "abbreviation"
+  },
+  {
+    "query_id": "Q21",
+    "query": "BK Smart Tech Center",
+    "category": "specialized"
+  },
+  {
+    "query_id": "Q22",
+    "query": "công nghệ bán dẫn vi mạch",
+    "category": "specialized"
+  },
+  {
+    "query_id": "Q23",
+    "query": "khoa học vật liệu SMSE",
+    "category": "specialized"
+  },
+  {
+    "query_id": "Q24",
+    "query": "hóa học và khoa học sự sống SCLS",
+    "category": "specialized"
+  },
+  {
+    "query_id": "Q25",
+    "query": "sinh hoạt công dân giữa khóa",
+    "category": "specialized"
+  }
+]
