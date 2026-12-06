@@ -35,3 +35,4 @@ all_extracted_results.json
 
 # Local Agent Scratch (optional: remove if you want tickets tracked in git)
 .scratch/
+graphify-out/
