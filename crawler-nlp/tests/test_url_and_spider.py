@@ -1,0 +1,865 @@
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hashlib
+import ipaddress
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+from OpenSSL import SSL
+from scrapy.exceptions import DownloadCancelledError, IgnoreRequest
+from scrapy.http import HtmlResponse, Request, Response
+from twisted.python.failure import Failure
+
+from crawler_nlp.config import (
+    DEFAULT_ALLOW_INSECURE_SSL_DOMAINS,
+    DEFAULT_SEED_URLS,
+    DEFAULT_SPA_DOMAINS,
+    CrawlerSettings,
+)
+from crawler_nlp.crawl_models import (
+    AttachmentDownloadPayload,
+    CrawledPagePayload,
+    CrawlStatusEvent,
+    KnownUrlState,
+    deserialize_crawl_item,
+    serialize_crawl_item,
+)
+from crawler_nlp.spider import (
+    ATTACHMENT_PRIORITY,
+    HTML_PRIORITY,
+    HustClientContextFactory,
+    HustRequestFingerprinter,
+    HustSpider,
+    build_scrapy_settings,
+    run_spider_collect,
+)
+from crawler_nlp.url_utils import (
+    DOCUMENT_EXTENSIONS,
+    MEDIA_EXTENSIONS,
+    canonicalize_url,
+    clean_filename_to_title,
+    compute_doc_id,
+    detect_doc_type,
+    extract_subdomain,
+    is_allowed_hust_url,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers for TLS certificate generation and local HTTP server tests
+# ---------------------------------------------------------------------------
+
+
+def _generate_ca_and_leaf(
+    common_name: str,
+    san_dns: str,
+) -> tuple[bytes, bytes, bytes]:
+    """Generate a test CA cert and a leaf cert+key signed by that CA."""
+    now = dt.datetime.now(dt.timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"Test CA {common_name}")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    leaf_cert = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(san_dns), x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    ca_pem = ca_cert.public_bytes(serialization.Encoding.PEM)
+    leaf_pem = leaf_cert.public_bytes(serialization.Encoding.PEM)
+    leaf_key_pem = leaf_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return ca_pem, leaf_pem, leaf_key_pem
+
+
+class _DummyTLSProtocol:
+    def __init__(self) -> None:
+        from types import SimpleNamespace
+
+        self.factory = SimpleNamespace(wrappedFactory=None)
+        self.failures: list[Failure] = []
+
+    def failVerification(self, failure: Failure) -> None:
+        self.failures.append(failure)
+
+
+def _run_memory_tls_handshake(
+    factory: HustClientContextFactory,
+    hostname: str,
+    leaf_pem: bytes,
+    leaf_key_pem: bytes,
+) -> list[Failure]:
+    """Perform a real OpenSSL memory-BIO handshake using factory.creatorForNetloc."""
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+    server_ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
+    server_ctx.use_certificate(x509.load_pem_x509_certificate(leaf_pem))
+    server_ctx.use_privatekey(load_pem_private_key(leaf_key_pem, password=None))
+
+    proto = _DummyTLSProtocol()
+    creator = factory.creatorForNetloc(hostname.encode("ascii"), 443)
+    client_conn = creator.clientConnectionForTLS(proto)  # type: ignore[arg-type]
+    client_conn.set_connect_state()
+
+    server_conn = SSL.Connection(server_ctx, None)
+    server_conn.set_accept_state()
+
+    def _pump(src: SSL.Connection, dst: SSL.Connection) -> None:
+        try:
+            data = src.bio_read(65536)
+            if data:
+                dst.bio_write(data)
+        except SSL.WantReadError:
+            pass
+
+    for _ in range(20):
+        client_done = False
+        server_done = False
+        try:
+            client_conn.do_handshake()
+            client_done = True
+        except SSL.WantReadError:
+            pass
+        _pump(client_conn, server_conn)
+
+        try:
+            server_conn.do_handshake()
+            server_done = True
+        except SSL.WantReadError:
+            pass
+        _pump(server_conn, client_conn)
+
+        if client_done and server_done:
+            return proto.failures
+
+    raise AssertionError("TLS handshake did not complete within 20 BIO rounds")
+
+
+# ---------------------------------------------------------------------------
+# 1. URL Utilities Tests
+# ---------------------------------------------------------------------------
+
+
+def test_url_utils_preserves_existing_canonicalization_behavior() -> None:
+    assert (
+        canonicalize_url("HTTPS://HUST.EDU.VN:443/vi/news/?b=2&utm_source=fb&a=1&fbclid=x#sec")
+        == "https://hust.edu.vn/vi/news?a=1&b=2"
+    )
+    assert (
+        canonicalize_url("https://sv-ctt.hust.edu.vn/#/thong-bao?utm_medium=web&id=5")
+        == "https://sv-ctt.hust.edu.vn/#/thong-bao?id=5"
+    )
+    assert (
+        canonicalize_url("https://hust.edu.vn/#/ignored")
+        == "https://hust.edu.vn/"
+    )
+    assert len(compute_doc_id("https://hust.edu.vn/")) == 64
+    assert extract_subdomain("https://soict.hust.edu.vn/vi") == "soict.hust.edu.vn"
+
+
+def test_is_allowed_hust_url_accepts_hust_and_rejects_external_or_non_http() -> None:
+    assert is_allowed_hust_url("https://hust.edu.vn/")
+    assert is_allowed_hust_url("http://soict.hust.edu.vn/vi/tuyen-sinh")
+    assert is_allowed_hust_url("https://sv-ctt.hust.edu.vn/#/thong-bao")
+    assert is_allowed_hust_url("https://a.b.hust.edu.vn:8443/path")
+
+    assert not is_allowed_hust_url("")
+    assert not is_allowed_hust_url("   ")
+    assert not is_allowed_hust_url("ftp://hust.edu.vn/file.pdf")
+    assert not is_allowed_hust_url("mailto:info@hust.edu.vn")
+    assert not is_allowed_hust_url("javascript:void(0)")
+    assert not is_allowed_hust_url("https://fakehust.edu.vn/")
+    assert not is_allowed_hust_url("https://hust.edu.vn.evil.com/")
+    assert not is_allowed_hust_url("https://google.com/?q=hust.edu.vn")
+    assert not is_allowed_hust_url("http://127.0.0.1:8000/")
+
+
+def test_document_and_media_extensions_and_detect_doc_type() -> None:
+    assert DOCUMENT_EXTENSIONS == frozenset({"pdf", "docx", "doc", "xlsx", "pptx", "txt"})
+    for ext in ("jpg", "jpeg", "png", "svg", "mp4", "mp3", "woff2", "css", "js", "zip", "rar"):
+        assert ext in MEDIA_EXTENSIONS
+
+    assert detect_doc_type("https://hust.edu.vn/files/QuyetDinh.PDF?download=1") == "pdf"
+    assert detect_doc_type("https://hust.edu.vn/files/mau.docx") == "docx"
+    assert detect_doc_type("https://hust.edu.vn/files/mau.doc") == "doc"
+    assert detect_doc_type("https://hust.edu.vn/files/diem.xlsx") == "xlsx"
+    assert detect_doc_type("https://hust.edu.vn/files/slide.pptx") == "pptx"
+    assert detect_doc_type("https://hust.edu.vn/files/readme.txt") == "txt"
+    assert detect_doc_type("https://hust.edu.vn/tin-tuc/hoc-bong") == "html"
+    assert detect_doc_type("https://hust.edu.vn/index.php?id=10") == "html"
+    assert detect_doc_type("https://hust.edu.vn/assets/logo.png") is None
+    assert detect_doc_type("https://hust.edu.vn/assets/app.min.js") is None
+    assert detect_doc_type("https://hust.edu.vn/assets/style.css") is None
+    assert detect_doc_type("https://hust.edu.vn/archive/docs.zip") is None
+
+    # Headers override / complement URL without extension
+    assert (
+        detect_doc_type(
+            "https://hust.edu.vn/download?id=12",
+            content_type="application/octet-stream",
+            content_disposition='attachment; filename="Ke_hoach_2026.docx"',
+        )
+        == "docx"
+    )
+    assert (
+        detect_doc_type(
+            "https://hust.edu.vn/download?id=13",
+            content_type="application/octet-stream",
+            content_disposition="attachment; filename*=UTF-8''Th%C3%B4ng%20b%C3%A1o.pdf",
+        )
+        == "pdf"
+    )
+    assert (
+        detect_doc_type(
+            "https://hust.edu.vn/download?id=14",
+            content_type="application/zip",
+            content_disposition='attachment; filename="sheet.xlsx"',
+        )
+        == "xlsx"
+    )
+    assert (
+        detect_doc_type(
+            "https://hust.edu.vn/files/doc.pdf",
+            content_type="text/html; charset=utf-8",
+        )
+        == "html"
+    )
+    assert (
+        detect_doc_type(
+            "https://hust.edu.vn/api/data",
+            content_type="application/json",
+        )
+        is None
+    )
+    assert (
+        detect_doc_type(
+            "https://hust.edu.vn/styles/site.css",
+            content_type="text/plain; charset=utf-8",
+        )
+        is None
+    )
+
+
+def test_clean_filename_to_title() -> None:
+    assert (
+        clean_filename_to_title(
+            "https://hust.edu.vn/uploads/2026/Thong_bao-hoc_bong_HUST_K68.pdf?v=2#page=1"
+        )
+        == "Thong bao hoc bong HUST K68"
+    )
+    assert clean_filename_to_title("Quyet%20dinh_123.docx") == "Quyet dinh 123"
+    assert clean_filename_to_title("QD.123_2026.pdf") == "QD.123 2026"
+    assert clean_filename_to_title("") == ""
+
+
+# ---------------------------------------------------------------------------
+# 2. Config and Models Tests
+# ---------------------------------------------------------------------------
+
+
+def test_crawler_settings_from_env_defaults_and_overrides() -> None:
+    defaults = CrawlerSettings.from_env({})
+    assert defaults.max_pages == 5000
+    assert defaults.max_depth == 4
+    assert defaults.download_delay == 1.0
+    assert defaults.concurrent_requests == 8
+    assert defaults.tika_base_url == "http://tika:9998"
+    assert defaults.tika_timeout_seconds == 30.0
+    assert defaults.max_attachment_bytes == 31457280
+    assert defaults.search_service_base_url == "http://search-service:8080"
+    assert defaults.internal_api_key == "changeme_internal_api_key"
+    assert defaults.spa_domains == DEFAULT_SPA_DOMAINS
+    assert defaults.allow_insecure_ssl_domains == DEFAULT_ALLOW_INSECURE_SSL_DOMAINS
+    assert defaults.custom_ca_bundle is None
+    assert defaults.seed_urls == DEFAULT_SEED_URLS
+    assert defaults.crawl_interval_minutes == 360
+    assert defaults.enable_scheduler is False
+
+    custom = CrawlerSettings.from_env(
+        {
+            "MAX_PAGES": "40",
+            "MAX_DEPTH": "3",
+            "DOWNLOAD_DELAY": "0.25",
+            "CONCURRENT_REQUESTS": "4",
+            "TIKA_BASE_URL": "http://localhost:19998",
+            "TIKA_TIMEOUT_SECONDS": "15.5",
+            "MAX_ATTACHMENT_BYTES": "1048576",
+            "SEARCH_SERVICE_BASE_URL": "http://localhost:18080",
+            "INTERNAL_API_KEY": "secret-123",
+            "SPA_DOMAINS": "sv-ctt.hust.edu.vn, ctt.hust.edu.vn",
+            "ALLOW_INSECURE_SSL_DOMAINS": "",
+            "CUSTOM_CA_BUNDLE": "/etc/ssl/hust-ca.pem",
+            "CRAWL_SEED_URLS": "https://hust.edu.vn/, https://soict.hust.edu.vn/",
+            "CRAWL_INTERVAL_MINUTES": "120",
+            "ENABLE_SCHEDULER": "true",
+        }
+    )
+    assert custom.max_pages == 40
+    assert custom.max_depth == 3
+    assert custom.download_delay == 0.25
+    assert custom.concurrent_requests == 4
+    assert custom.tika_base_url == "http://localhost:19998"
+    assert custom.tika_timeout_seconds == 15.5
+    assert custom.max_attachment_bytes == 1048576
+    assert custom.search_service_base_url == "http://localhost:18080"
+    assert custom.internal_api_key == "secret-123"
+    assert custom.spa_domains == ("sv-ctt.hust.edu.vn", "ctt.hust.edu.vn")
+    assert custom.allow_insecure_ssl_domains == ()
+    assert custom.custom_ca_bundle == "/etc/ssl/hust-ca.pem"
+    assert custom.seed_urls == ("https://hust.edu.vn/", "https://soict.hust.edu.vn/")
+    assert custom.crawl_interval_minutes == 120
+    assert custom.enable_scheduler is True
+    assert CrawlerSettings.from_dict(custom.to_dict()) == custom
+
+    with pytest.raises(ValueError):
+        CrawlerSettings.from_env({"ENABLE_SCHEDULER": "maybe"})
+
+
+def test_crawl_models_contracts_and_serialization_roundtrip() -> None:
+    now = dt.datetime(2026, 12, 8, 10, 30, 0, tzinfo=dt.timezone.utc)
+    state = KnownUrlState.from_mapping(
+        {
+            "doc_id": "a" * 64,
+            "canonical_url": "https://hust.edu.vn/",
+            "etag": '"v1"',
+            "last_modified": "Mon, 07 Dec 2026 00:00:00 GMT",
+            "content_hash": "b" * 64,
+            "consecutive_failures": 1,
+            "sync_status": "SYNCED",
+        }
+    )
+    assert state.etag == '"v1"'
+
+    # Compatibility with crawl_sync.load_known_url_states() (canonical_url as outer dict key)
+    state_from_key = KnownUrlState.from_mapping(
+        {
+            "doc_id": "a" * 64,
+            "etag": '"v1"',
+            "last_modified": "Mon, 07 Dec 2026 00:00:00 GMT",
+            "content_hash": "b" * 64,
+            "consecutive_failures": 1,
+            "sync_status": "SYNCED",
+        },
+        canonical_url="https://hust.edu.vn/",
+    )
+    assert state_from_key == state
+
+    with pytest.raises(KeyError):
+        KnownUrlState.from_mapping({"doc_id": "a" * 64})
+    with pytest.raises(ValueError):
+        KnownUrlState.from_mapping({"doc_id": "a" * 64}, canonical_url="   ")
+
+    page = CrawledPagePayload(
+        doc_id="a" * 64,
+        canonical_url="https://hust.edu.vn/",
+        subdomain="hust.edu.vn",
+        doc_type="html",
+        title_raw="Trang chủ HUST",
+        content_raw="Đại học Bách khoa Hà Nội",
+        content_hash="c" * 64,
+        etag='"v2"',
+        last_modified=None,
+        http_status=200,
+        published_at=now,
+        crawled_at=now,
+    )
+    att = AttachmentDownloadPayload(
+        doc_id="d" * 64,
+        canonical_url="https://hust.edu.vn/qd.pdf",
+        subdomain="hust.edu.vn",
+        doc_type="pdf",
+        filename="qd.pdf",
+        anchor_text="Quyết định học bổng",
+        raw_bytes=b"%PDF-1.4\x00binary",
+        etag=None,
+        last_modified=None,
+        http_status=200,
+        crawled_at=now,
+    )
+    evt = CrawlStatusEvent(
+        doc_id="e" * 64,
+        canonical_url="https://hust.edu.vn/old",
+        http_status=404,
+        etag=None,
+        last_modified=None,
+        event_type="gone",
+    )
+
+    assert deserialize_crawl_item(serialize_crawl_item(page)) == page
+    assert deserialize_crawl_item(serialize_crawl_item(att)) == att
+    assert deserialize_crawl_item(serialize_crawl_item(evt)) == evt
+
+    with pytest.raises(ValueError):
+        CrawlStatusEvent(
+            doc_id="f" * 64,
+            canonical_url="https://hust.edu.vn/x",
+            http_status=500,
+            etag=None,
+            last_modified=None,
+            event_type="invalid_status",  # type: ignore[arg-type]
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Spider Unit Tests (async start, Playwright fallback, priority, events)
+# ---------------------------------------------------------------------------
+
+
+def test_spider_async_start_conditional_headers_and_selective_playwright() -> None:
+    # Exact dict shape returned by crawl_sync.load_known_url_states() (without inner canonical_url)
+    known = {
+        "https://hust.edu.vn/": {
+            "doc_id": compute_doc_id("https://hust.edu.vn/"),
+            "etag": '"etag-1"',
+            "last_modified": "Tue, 08 Dec 2026 00:00:00 GMT",
+            "content_hash": "b" * 64,
+            "consecutive_failures": 0,
+            "sync_status": "SYNCED",
+        }
+    }
+    settings = CrawlerSettings()
+    spider = HustSpider(
+        settings=settings,
+        seeds=[
+            "https://hust.edu.vn/?utm_source=test",
+            "https://sv-ctt.hust.edu.vn/#/thong-bao",
+            "https://sv-ctt.hust.edu.vn/files/qd.pdf",
+            "https://ts.hust.edu.vn/",
+            "https://external-evil.com/",
+            "mailto:test@hust.edu.vn",
+        ],
+        known_urls=known,
+    )
+
+    async def _collect() -> list[Request]:
+        return [req async for req in spider.start()]
+
+    reqs = asyncio.run(_collect())
+    by_url = {req.url: req for req in reqs}
+    assert set(by_url.keys()) == {
+        "https://hust.edu.vn/",
+        "https://sv-ctt.hust.edu.vn/#/thong-bao",
+        "https://sv-ctt.hust.edu.vn/files/qd.pdf",
+        "https://ts.hust.edu.vn/",
+    }
+
+    main_req = by_url["https://hust.edu.vn/"]
+    assert main_req.headers.get(b"If-None-Match") == b'"etag-1"'
+    assert main_req.headers.get(b"If-Modified-Since") == b"Tue, 08 Dec 2026 00:00:00 GMT"
+    assert not main_req.meta.get("playwright")
+
+    spa_req = by_url["https://sv-ctt.hust.edu.vn/#/thong-bao"]
+    assert spa_req.meta.get("playwright") is True
+    assert spa_req.meta.get("playwright_context") == "default"
+    assert spa_req.meta.get("playwright_context_kwargs") == {"ignore_https_errors": False}
+
+    # Attachment on SPA host must NOT trigger Playwright and must get higher priority
+    spa_pdf_req = by_url["https://sv-ctt.hust.edu.vn/files/qd.pdf"]
+    assert not spa_pdf_req.meta.get("playwright")
+    assert spa_pdf_req.priority == ATTACHMENT_PRIORITY
+
+
+def test_request_fingerprinter_preserves_spa_hash_routes() -> None:
+    fp = HustRequestFingerprinter()
+    r_spa1 = Request("https://sv-ctt.hust.edu.vn/#/thong-bao")
+    r_spa2 = Request("https://sv-ctt.hust.edu.vn/#/lich-thi")
+    assert fp.fingerprint(r_spa1) != fp.fingerprint(r_spa2)
+
+    r_norm1 = Request("https://hust.edu.vn/news/?utm_source=fb#top")
+    r_norm2 = Request("https://HUST.EDU.VN/news")
+    assert fp.fingerprint(r_norm1) == fp.fingerprint(r_norm2)
+
+
+def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
+    spider = HustSpider(settings=CrawlerSettings())
+    thin_url = "https://hust.edu.vn/spa-page"
+    thin_html = b"<html><head><title>SPA Shell</title></head><body><div id='app'>Loading</div></body></html>"
+
+    req1 = Request(thin_url, meta={"handle_httpstatus_all": True})
+    resp1 = HtmlResponse(url=thin_url, request=req1, body=thin_html, encoding="utf-8", status=200)
+    out1 = list(spider.parse(resp1))
+
+    assert len(out1) == 1
+    retry_req = out1[0]
+    assert isinstance(retry_req, Request)
+    assert retry_req.meta["playwright"] is True
+    assert retry_req.meta["playwright_retried"] is True
+    assert retry_req.dont_filter is True
+    assert b"If-None-Match" not in retry_req.headers
+
+    # Even if Playwright still renders < 200 chars, it must emit payload and NOT retry again
+    resp2 = HtmlResponse(
+        url=thin_url,
+        request=retry_req,
+        body=thin_html,
+        encoding="utf-8",
+        status=200,
+    )
+    out2 = list(spider.parse(resp2))
+    assert len(out2) == 1
+    assert isinstance(out2[0], CrawledPagePayload)
+    assert out2[0].title_raw == "SPA Shell"
+
+    # If Playwright crashes/cannot start during fallback retry, recover static payload safely
+    assert list(spider.handle_error(Failure(RuntimeError("No request")))) == []
+    fail_obj = Failure(RuntimeError("Executable doesn't exist"))
+    fail_obj.request = retry_req  # type: ignore[attr-defined]
+    recovered_out = list(spider.handle_error(fail_obj))
+    assert len(recovered_out) == 1
+    assert isinstance(recovered_out[0], CrawledPagePayload)
+    assert recovered_out[0].canonical_url == thin_url
+
+    # Oversized download cancellation must NOT emit transient_failure
+    oversized_req = Request("https://hust.edu.vn/big.pdf")
+    cancel_fail = Failure(DownloadCancelledError("Received 500 bytes which is larger than download max size (100)"))
+    cancel_fail.request = oversized_req  # type: ignore[attr-defined]
+    assert list(spider.handle_error(cancel_fail)) == []
+
+    # Real network failure emits transient_failure
+    net_req = Request("https://hust.edu.vn/timeout")
+    net_fail = Failure(TimeoutError("timed out"))
+    net_fail.request = net_req  # type: ignore[attr-defined]
+    net_out = list(spider.handle_error(net_fail))
+    assert len(net_out) == 1
+    assert isinstance(net_out[0], CrawlStatusEvent)
+    assert net_out[0].event_type == "transient_failure"
+
+    # IgnoreRequest must emit nothing
+    ign_fail = Failure(IgnoreRequest("offsite"))
+    ign_fail.request = net_req  # type: ignore[attr-defined]
+    assert list(spider.handle_error(ign_fail)) == []
+
+
+def test_spider_status_events_link_prioritization_and_attachment_limit() -> None:
+    spider = HustSpider(settings=CrawlerSettings(max_attachment_bytes=32))
+
+    # 304, 404, 410, 503, 403
+    for status, expected in [(304, "not_modified"), (404, "gone"), (410, "gone"), (503, "transient_failure")]:
+        url = f"https://hust.edu.vn/status-{status}"
+        resp = Response(url=url, status=status, request=Request(url))
+        items = list(spider.parse(resp))
+        assert len(items) == 1
+        assert isinstance(items[0], CrawlStatusEvent)
+        assert items[0].event_type == expected
+        assert items[0].http_status == status
+
+    forbidden = Response(url="https://hust.edu.vn/secret", status=403, request=Request("https://hust.edu.vn/secret"))
+    assert list(spider.parse(forbidden)) == []
+
+    # HTML with >= 200 chars + attachment/html/media/external links
+    long_text = "Đại học Bách khoa Hà Nội thông báo tuyển sinh và học bổng sinh viên. " * 6
+    html_body = (
+        f"<html><head><title>Tin tức</title></head><body>"
+        f"<p>{long_text}</p>"
+        f"<a href='/files/thong_bao.pdf'>Thông báo chính thức</a>"
+        f"<a href='/files/icon_link.docx'><img alt='Biểu mẫu DOCX'/></a>"
+        f"<a href='/tin-tuc/bai-1?utm_source=zalo'>Bài 1</a>"
+        f"<a href='/img/banner.png'>Banner</a>"
+        f"<a href='https://evil.example.com/phish'>Ngoài phạm vi</a>"
+        f"</body></html>"
+    ).encode("utf-8")
+    page_url = "https://hust.edu.vn/tin-tuc"
+    page_resp = HtmlResponse(url=page_url, status=200, body=html_body, encoding="utf-8", request=Request(page_url))
+    outputs = list(spider.parse(page_resp))
+
+    payload = outputs[0]
+    assert isinstance(payload, CrawledPagePayload)
+    assert payload.doc_type == "html"
+    assert payload.content_hash == hashlib.sha256(
+        f"{payload.title_raw}\n{payload.content_raw}".encode("utf-8")
+    ).hexdigest()
+
+    child_reqs = [item for item in outputs[1:] if isinstance(item, Request)]
+    child_by_url = {req.url: req for req in child_reqs}
+    assert set(child_by_url.keys()) == {
+        "https://hust.edu.vn/files/thong_bao.pdf",
+        "https://hust.edu.vn/files/icon_link.docx",
+        "https://hust.edu.vn/tin-tuc/bai-1",
+    }
+    assert child_by_url["https://hust.edu.vn/files/thong_bao.pdf"].priority == ATTACHMENT_PRIORITY
+    assert child_by_url["https://hust.edu.vn/files/thong_bao.pdf"].meta["anchor_text"] == "Thông báo chính thức"
+    assert child_by_url["https://hust.edu.vn/files/icon_link.docx"].meta["anchor_text"] == "Biểu mẫu DOCX"
+    assert child_by_url["https://hust.edu.vn/tin-tuc/bai-1"].priority == HTML_PRIORITY
+
+    # Attachment within limit vs exceeding max_attachment_bytes (32 bytes)
+    ok_pdf = Response(
+        url="https://hust.edu.vn/files/ok.pdf",
+        status=200,
+        body=b"%PDF-1.4 small",
+        request=Request("https://hust.edu.vn/files/ok.pdf", meta={"anchor_text": "Tài liệu nhỏ"}),
+    )
+    ok_out = list(spider.parse(ok_pdf))
+    assert len(ok_out) == 1
+    assert isinstance(ok_out[0], AttachmentDownloadPayload)
+    assert ok_out[0].filename == "ok.pdf"
+    assert ok_out[0].anchor_text == "Tài liệu nhỏ"
+
+    big_pdf = Response(
+        url="https://hust.edu.vn/files/big.pdf",
+        status=200,
+        body=b"%PDF-1.4 " + (b"x" * 100),
+        request=Request("https://hust.edu.vn/files/big.pdf"),
+    )
+    assert list(spider.parse(big_pdf)) == []
+
+
+# ---------------------------------------------------------------------------
+# 4. Per-Domain TLS / ClientContextFactory Tests
+# ---------------------------------------------------------------------------
+
+
+def test_client_context_factory_per_domain_tls_and_custom_ca_bundle(tmp_path: Path) -> None:
+    _, leaf_ts_pem, leaf_ts_key = _generate_ca_and_leaf("ts.hust.edu.vn", "ts.hust.edu.vn")
+    ca_a_pem, leaf_hust_pem, leaf_hust_key = _generate_ca_and_leaf("hust.edu.vn", "hust.edu.vn")
+    _, untrusted_hust_pem, untrusted_hust_key = _generate_ca_and_leaf("hust.edu.vn", "hust.edu.vn")
+
+    ca_bundle = tmp_path / "hust-ca.pem"
+    ca_bundle.write_bytes(ca_a_pem)
+
+    factory = HustClientContextFactory(
+        allow_insecure_ssl_domains=("ts.hust.edu.vn",),
+        custom_ca_bundle=str(ca_bundle),
+    )
+
+    # ts.hust.edu.vn is in allow_insecure_ssl_domains -> untrusted self-signed cert succeeds
+    failures_ts = _run_memory_tls_handshake(factory, "ts.hust.edu.vn", leaf_ts_pem, leaf_ts_key)
+    assert failures_ts == []
+
+    # hust.edu.vn signed by custom_ca_bundle succeeds cleanly
+    failures_hust_ok = _run_memory_tls_handshake(factory, "hust.edu.vn", leaf_hust_pem, leaf_hust_key)
+    assert failures_hust_ok == []
+
+    # hust.edu.vn signed by an untrusted CA fails TLS handshake!
+    with pytest.raises(SSL.Error):
+        _run_memory_tls_handshake(factory, "hust.edu.vn", untrusted_hust_pem, untrusted_hust_key)
+
+    # Hostname mismatch fails TLS verification even when signed by trusted CA
+    with pytest.raises(SSL.Error):
+        _run_memory_tls_handshake(factory, "soict.hust.edu.vn", leaf_hust_pem, leaf_hust_key)
+
+    # Verify from_crawler picks up ALLOW_INSECURE_SSL_DOMAINS and CUSTOM_CA_BUNDLE
+    from scrapy.crawler import Crawler
+
+    scrapy_settings = build_scrapy_settings(
+        CrawlerSettings(
+            allow_insecure_ssl_domains=("ts.hust.edu.vn",),
+            custom_ca_bundle=str(ca_bundle),
+        )
+    )
+    crawler = Crawler(HustSpider, scrapy_settings)
+    crawler_factory = HustClientContextFactory.from_crawler(crawler)
+    assert crawler_factory.is_insecure_domain("ts.hust.edu.vn")
+    assert not crawler_factory.is_insecure_domain("hust.edu.vn")
+    assert crawler_factory.custom_ca_bundle == str(ca_bundle)
+
+    with pytest.raises(FileNotFoundError):
+        HustClientContextFactory(custom_ca_bundle=str(tmp_path / "missing.pem"))
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-End Subprocess Runner Integration Tests (Repeated Cycles Safe)
+# ---------------------------------------------------------------------------
+
+
+def test_run_spider_collect_e2e_repeated_cycles_robots_priorities_and_events() -> None:
+    long_body = "Đại học Bách khoa Hà Nội thông báo tuyển sinh học bổng nghiên cứu khoa học. " * 6
+    thin_body = "<div>Loading SPA</div>"
+    index_links = "".join(
+        f'<a href="/extra-{i}.html">Trang phụ {i}</a>' for i in range(1, 10)
+    )
+    index_html = (
+        "<html><head><title>Cổng thông tin</title></head><body>"
+        f"<p>{long_body}</p>"
+        f"{index_links}"
+        '<a href="/files/quyet_dinh.pdf">Quyết định học bổng</a>'
+        '<a href="/files/oversized.pdf">Tài liệu quá khổ</a>'
+        '<a href="/private/secret.html">Riêng tư</a>'
+        '<a href="/static/logo.png">Ảnh logo</a>'
+        '<a href="/thin-spa">SPA mỏng</a>'
+        '<a href="https://outside.example.org/page">Ngoài trường</a>'
+        "</body></html>"
+    ).encode("utf-8")
+
+    visited_paths: list[str] = []
+
+    class MockHustHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            visited_paths.append(self.path)
+            if self.path == "/robots.txt":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"User-agent: *\nDisallow: /private/\n")
+            elif self.path == "/":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("ETag", '"home-v1"')
+                self.end_headers()
+                self.wfile.write(index_html)
+            elif self.path == "/thin-spa":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(f"<html><head><title>Thin</title></head><body>{thin_body}</body></html>".encode("utf-8"))
+            elif self.path.startswith("/extra-"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    f"<html><head><title>Extra {self.path}</title></head><body><p>{long_body}</p></body></html>".encode("utf-8")
+                )
+            elif self.path == "/files/quyet_dinh.pdf":
+                pdf_bytes = b"%PDF-1.4 sample content"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(pdf_bytes)))
+                self.end_headers()
+                self.wfile.write(pdf_bytes)
+            elif self.path == "/files/oversized.pdf":
+                huge_bytes = b"%PDF-1.4 " + (b"A" * 512)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(huge_bytes)))
+                self.end_headers()
+                self.wfile.write(huge_bytes)
+            elif self.path == "/unchanged":
+                if self.headers.get("If-None-Match") == '"unchanged-v1"':
+                    self.send_response(304)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"changed")
+            elif self.path == "/gone":
+                self.send_response(410)
+                self.end_headers()
+            elif self.path == "/flaky":
+                self.send_response(503)
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), MockHustHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        settings = CrawlerSettings(
+            max_pages=8,
+            max_depth=2,
+            download_delay=0.0,
+            concurrent_requests=2,
+            max_attachment_bytes=128,
+        )
+        # Exact dict shape returned by crawl_sync.load_known_url_states() (without inner canonical_url)
+        known_urls = {
+            f"{base_url}/unchanged": {
+                "doc_id": compute_doc_id(f"{base_url}/unchanged"),
+                "etag": '"unchanged-v1"',
+                "last_modified": None,
+                "content_hash": None,
+                "consecutive_failures": 0,
+                "sync_status": "SYNCED",
+            }
+        }
+        seeds = [
+            f"{base_url}/",
+            f"{base_url}/unchanged",
+            f"{base_url}/gone",
+            f"{base_url}/flaky",
+            "https://evil.example.org/skip",
+        ]
+
+        # Cycle 1 (with Playwright enabled: thin-spa falls back safely even if Chromium is absent)
+        items_1, pages_1 = run_spider_collect(
+            settings,
+            seeds=seeds,
+            known_urls=known_urls,
+            allow_hosts=("127.0.0.1",),
+            enable_playwright=True,
+        )
+        assert pages_1 >= 4
+        assert "/private/secret.html" not in visited_paths
+        assert "/static/logo.png" not in visited_paths
+
+        attachments = [x for x in items_1 if isinstance(x, AttachmentDownloadPayload)]
+        assert [a.filename for a in attachments] == ["quyet_dinh.pdf"]
+        assert attachments[0].anchor_text == "Quyết định học bổng"
+        assert attachments[0].raw_bytes == b"%PDF-1.4 sample content"
+
+        events_by_url = {
+            x.canonical_url: x for x in items_1 if isinstance(x, CrawlStatusEvent)
+        }
+        assert events_by_url[f"{base_url}/unchanged"].event_type == "not_modified"
+        assert events_by_url[f"{base_url}/gone"].event_type == "gone"
+        assert events_by_url[f"{base_url}/flaky"].event_type == "transient_failure"
+
+        # Cycle 2 in the SAME process must succeed without Twisted ReactorNotRestartable
+        items_2, pages_2 = run_spider_collect(
+            settings,
+            seeds=[f"{base_url}/", f"{base_url}/unchanged"],
+            known_urls=known_urls,
+            allow_hosts=("127.0.0.1",),
+            enable_playwright=False,
+        )
+        assert pages_2 >= 2
+        assert any(
+            isinstance(x, CrawledPagePayload) and x.canonical_url == f"{base_url}/"
+            for x in items_2
+        )
+        assert any(
+            isinstance(x, CrawlStatusEvent)
+            and x.canonical_url == f"{base_url}/unchanged"
+            and x.event_type == "not_modified"
+            for x in items_2
+        )
+
+        # Check Scrapy settings builder output
+        scrapy_cfg = build_scrapy_settings(settings, enable_playwright=True)
+        assert scrapy_cfg["ROBOTSTXT_OBEY"] is True
+        assert scrapy_cfg["CLOSESPIDER_PAGECOUNT"] == 8
+        assert scrapy_cfg["DEPTH_LIMIT"] == 2
+        assert scrapy_cfg["DOWNLOAD_DELAY"] == 0.0
+        assert scrapy_cfg["CONCURRENT_REQUESTS"] == 2
+    finally:
+        server.shutdown()
+        server.server_close()
