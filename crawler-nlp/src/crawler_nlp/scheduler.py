@@ -93,6 +93,8 @@ def _process_crawled_page(
         is_scanned=False,
         published_at=item.published_at,
         crawled_at=item.crawled_at,
+        sapo=item.sapo,
+        outlinks=item.outlinks,
         **db_kwargs,
     )
     _increment_doc_type(doc_type_counts, item.doc_type)

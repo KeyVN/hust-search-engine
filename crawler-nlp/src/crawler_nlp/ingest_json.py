@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +13,23 @@ from typing import Any, Iterable, Sequence
 
 import httpx
 
-from crawler_nlp.db import connect_db
+from crawler_nlp.db import connect_db, ensure_schema_once
+from crawler_nlp.link_processing import (
+    DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+    DocumentLinkRecord,
+    aggregate_inlink_texts,
+    build_three_part_document_fields,
+    extract_clean_links_from_source,
+    extract_sapo_from_content,
+    filter_boilerplate_links,
+    normalize_inline_text,
+)
 from crawler_nlp.nlp import normalize_and_tokenize, strip_vietnamese_diacritics
 from crawler_nlp.url_utils import canonicalize_url, compute_doc_id, extract_subdomain
 
 MAX_BATCH_SIZE = 100
+_SAPO_ITEM_KEYS: tuple[str, ...] = ("sapo", "meta_description", "description", "summary")
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +48,11 @@ class PreparedDocument:
     is_scanned: bool
     published_at: datetime | None
     crawled_at: datetime
+    intro_raw: str = ""
+    intro_segmented: str = ""
+    intro_ascii: str = ""
+    inlink_text_raw: str = ""
+    structured_search_text: str = ""
 
     def to_batch_payload(self) -> dict[str, Any]:
         published_ms = (
@@ -51,6 +69,9 @@ class PreparedDocument:
             "title_raw": self.title_raw,
             "title_segmented": self.title_segmented,
             "title_ascii": self.title_ascii,
+            "intro_raw": self.intro_raw,
+            "intro_segmented": self.intro_segmented,
+            "intro_ascii": self.intro_ascii,
             "content_raw": self.content_raw,
             "content_segmented": self.content_segmented,
             "content_ascii": self.content_ascii,
@@ -60,29 +81,52 @@ class PreparedDocument:
         }
 
 
-def prepare_document(
-    raw_item: dict[str, Any],
-    *,
-    crawled_at: datetime | None = None,
-) -> PreparedDocument | None:
-    """Transform a raw extracted JSON record into a PreparedDocument."""
+def _resolve_raw_identity(raw_item: Mapping[str, Any]) -> tuple[str, str, str] | None:
     raw_url = str(raw_item.get("url") or "").strip()
     if not raw_url:
         return None
-
-    canonical_url = canonicalize_url(raw_url)
+    try:
+        canonical_url = canonicalize_url(raw_url)
+    except ValueError:
+        return None
     doc_id = compute_doc_id(canonical_url)
     subdomain = extract_subdomain(canonical_url)
     if not subdomain:
         return None
+    return doc_id, canonical_url, subdomain
 
-    title_raw = str(raw_item.get("title") or "").strip()
-    content_raw = str(raw_item.get("content") or "").strip()
 
-    title_tok = normalize_and_tokenize(title_raw)
-    content_tok = normalize_and_tokenize(content_raw)
+def _resolve_item_sapo(raw_item: Mapping[str, Any], content_raw: str, title_raw: str) -> str:
+    for key in _SAPO_ITEM_KEYS:
+        if key in raw_item and raw_item[key] is not None:
+            return normalize_inline_text(raw_item[key])
+    return extract_sapo_from_content(content_raw, title_raw)
+
+
+def prepare_document(
+    raw_item: dict[str, Any],
+    *,
+    inlink_text_raw: str = "",
+    crawled_at: datetime | None = None,
+) -> PreparedDocument | None:
+    """Transform a raw extracted JSON record into a 3-part PreparedDocument."""
+    identity = _resolve_raw_identity(raw_item)
+    if identity is None:
+        return None
+    doc_id, canonical_url, subdomain = identity
+
+    raw_title = normalize_inline_text(raw_item.get("title") or "")
+    raw_content = normalize_inline_text(raw_item.get("content") or "")
+    sapo = _resolve_item_sapo(raw_item, raw_content, raw_title)
+
+    fields = build_three_part_document_fields(
+        title_raw=raw_title,
+        sapo=sapo,
+        body_raw=raw_content,
+        inlink_text_raw=inlink_text_raw,
+    )
     content_hash = hashlib.sha256(
-        f"{title_raw}\n{content_raw}".encode("utf-8")
+        f"{fields.title_raw}\n{raw_content}".encode("utf-8")
     ).hexdigest()
 
     ts = crawled_at or datetime.now(timezone.utc)
@@ -91,26 +135,33 @@ def prepare_document(
         canonical_url=canonical_url,
         subdomain=subdomain,
         doc_type="html",
-        title_raw=title_raw,
-        title_segmented=title_tok.segmented,
-        title_ascii=title_tok.ascii,
-        content_raw=content_raw,
-        content_segmented=content_tok.segmented,
-        content_ascii=content_tok.ascii,
+        title_raw=fields.title_raw,
+        title_segmented=fields.title_segmented,
+        title_ascii=fields.title_ascii,
+        content_raw=fields.content_raw,
+        content_segmented=fields.content_segmented,
+        content_ascii=fields.content_ascii,
         content_hash=content_hash,
         is_scanned=False,
         published_at=None,
         crawled_at=ts,
+        intro_raw=fields.intro_raw,
+        intro_segmented=fields.intro_segmented,
+        intro_ascii=fields.intro_ascii,
+        inlink_text_raw=fields.inlink_text_raw,
+        structured_search_text=fields.structured_search_text,
     )
 
 
-def load_and_prepare_json(
+def load_and_prepare_json_with_links(
     input_path: Path,
     *,
     limit: int | None = None,
     crawled_at: datetime | None = None,
-) -> list[PreparedDocument]:
-    """Load extracted JSON records, deduplicate by doc_id, and tokenize with PyVi."""
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+) -> tuple[list[PreparedDocument], list[DocumentLinkRecord]]:
+    """Load extracted JSON records, filter olinks boilerplate, and build 3-part documents."""
     with input_path.open("r", encoding="utf-8") as fp:
         raw_items = json.load(fp)
 
@@ -121,18 +172,68 @@ def load_and_prepare_json(
         raw_items = raw_items[:limit]
 
     ts = crawled_at or datetime.now(timezone.utc)
-    by_doc_id: dict[str, PreparedDocument] = {}
+    deduped_items: dict[str, tuple[str, dict[str, Any]]] = {}
     for item in raw_items:
         if not isinstance(item, dict):
             continue
-        doc = prepare_document(item, crawled_at=ts)
-        if doc is None:
+        identity = _resolve_raw_identity(item)
+        if identity is None:
             continue
-        existing = by_doc_id.get(doc.doc_id)
-        if existing is None or len(doc.content_raw) >= len(existing.content_raw):
-            by_doc_id[doc.doc_id] = doc
+        doc_id, _canonical_url, _subdomain = identity
+        item_content_len = len(str(item.get("content") or "").strip())
+        existing = deduped_items.get(doc_id)
+        if existing is None or item_content_len >= len(str(existing[1].get("content") or "").strip()):
+            deduped_items[doc_id] = (doc_id, item)
 
-    return list(by_doc_id.values())
+    raw_clean_links: list[DocumentLinkRecord] = []
+    for doc_id, item in deduped_items.values():
+        raw_clean_links.extend(
+            extract_clean_links_from_source(
+                doc_id,
+                item.get("olinks"),
+                apply_junk_filter=True,
+            )
+        )
+
+    clean_links = filter_boilerplate_links(
+        raw_clean_links,
+        total_source_docs=len(deduped_items),
+        max_doc_freq_ratio=max_doc_freq_ratio,
+        min_source_docs=min_source_docs,
+        apply_junk_filter=True,
+    )
+    inlinks_by_doc_id = aggregate_inlink_texts(clean_links)
+
+    docs: list[PreparedDocument] = []
+    for doc_id, item in deduped_items.values():
+        doc = prepare_document(
+            item,
+            inlink_text_raw=inlinks_by_doc_id.get(doc_id, ""),
+            crawled_at=ts,
+        )
+        if doc is not None:
+            docs.append(doc)
+
+    return docs, clean_links
+
+
+def load_and_prepare_json(
+    input_path: Path,
+    *,
+    limit: int | None = None,
+    crawled_at: datetime | None = None,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+) -> list[PreparedDocument]:
+    """Load extracted JSON records, deduplicate by doc_id, enrich inlinks, and tokenize."""
+    docs, _links = load_and_prepare_json_with_links(
+        input_path,
+        limit=limit,
+        crawled_at=crawled_at,
+        max_doc_freq_ratio=max_doc_freq_ratio,
+        min_source_docs=min_source_docs,
+    )
+    return docs
 
 
 def chunk_batches(
@@ -155,6 +256,10 @@ INSERT INTO crawled_documents (
     subdomain,
     doc_type,
     title_raw,
+    intro_raw,
+    intro_segmented,
+    inlink_text_raw,
+    structured_search_text,
     content_raw,
     content_segmented,
     content_hash,
@@ -171,6 +276,10 @@ INSERT INTO crawled_documents (
     %(subdomain)s,
     %(doc_type)s,
     %(title_raw)s,
+    %(intro_raw)s,
+    %(intro_segmented)s,
+    %(inlink_text_raw)s,
+    %(structured_search_text)s,
     %(content_raw)s,
     %(content_segmented)s,
     %(content_hash)s,
@@ -187,6 +296,10 @@ ON CONFLICT (doc_id) DO UPDATE SET
     subdomain = EXCLUDED.subdomain,
     doc_type = EXCLUDED.doc_type,
     title_raw = EXCLUDED.title_raw,
+    intro_raw = EXCLUDED.intro_raw,
+    intro_segmented = EXCLUDED.intro_segmented,
+    inlink_text_raw = EXCLUDED.inlink_text_raw,
+    structured_search_text = EXCLUDED.structured_search_text,
     content_raw = EXCLUDED.content_raw,
     content_segmented = EXCLUDED.content_segmented,
     content_hash = EXCLUDED.content_hash,
@@ -197,6 +310,22 @@ ON CONFLICT (doc_id) DO UPDATE SET
     published_at = EXCLUDED.published_at,
     crawled_at = EXCLUDED.crawled_at,
     updated_at = NOW();
+"""
+
+_INSERT_DOCUMENT_LINK_SQL = """
+INSERT INTO document_links (
+    source_doc_id,
+    target_doc_id,
+    target_url,
+    anchor_text,
+    extended_text
+) VALUES (
+    %(source_doc_id)s,
+    %(target_doc_id)s,
+    %(target_url)s,
+    %(anchor_text)s,
+    %(extended_text)s
+);
 """
 
 
@@ -211,6 +340,10 @@ def upsert_documents_to_db(docs: Sequence[PreparedDocument], dsn: str | None = N
             "subdomain": d.subdomain,
             "doc_type": d.doc_type,
             "title_raw": d.title_raw,
+            "intro_raw": d.intro_raw,
+            "intro_segmented": d.intro_segmented,
+            "inlink_text_raw": d.inlink_text_raw,
+            "structured_search_text": d.structured_search_text,
             "content_raw": d.content_raw,
             "content_segmented": d.content_segmented,
             "content_hash": d.content_hash,
@@ -221,8 +354,49 @@ def upsert_documents_to_db(docs: Sequence[PreparedDocument], dsn: str | None = N
         for d in docs
     ]
     with connect_db(dsn) as conn:
+        ensure_schema_once(conn)
         with conn.cursor() as cur:
             cur.executemany(_UPSERT_SQL, rows)
+        conn.commit()
+    return len(rows)
+
+
+def save_document_links_to_db(
+    links: Sequence[DocumentLinkRecord],
+    dsn: str | None = None,
+    *,
+    source_doc_ids: Sequence[str] | None = None,
+) -> int:
+    """Idempotently persist clean outgoing links into PostgreSQL document_links."""
+    ids_to_clear = sorted(
+        {
+            *(doc_id.strip() for doc_id in (source_doc_ids or ()) if doc_id and doc_id.strip()),
+            *(link.source_doc_id.strip() for link in links if link.source_doc_id.strip()),
+        }
+    )
+    if not ids_to_clear and not links:
+        return 0
+
+    rows = [
+        {
+            "source_doc_id": link.source_doc_id,
+            "target_doc_id": link.target_doc_id,
+            "target_url": link.target_url,
+            "anchor_text": link.anchor_text,
+            "extended_text": link.extended_text,
+        }
+        for link in links
+    ]
+    with connect_db(dsn) as conn:
+        ensure_schema_once(conn)
+        with conn.cursor() as cur:
+            if ids_to_clear:
+                cur.execute(
+                    "DELETE FROM document_links WHERE source_doc_id = ANY(%s)",
+                    (ids_to_clear,),
+                )
+            if rows:
+                cur.executemany(_INSERT_DOCUMENT_LINK_SQL, rows)
         conn.commit()
     return len(rows)
 
@@ -231,7 +405,8 @@ def load_pending_documents_from_db(dsn: str | None = None) -> list[PreparedDocum
     """Load PENDING_UPSERT / FAILED documents from PostgreSQL for syncing."""
     query = """
         SELECT doc_id, canonical_url, subdomain, doc_type,
-               title_raw, content_raw, content_segmented, content_hash,
+               title_raw, intro_raw, intro_segmented, inlink_text_raw, structured_search_text,
+               content_raw, content_segmented, content_hash,
                is_scanned, published_at, crawled_at
         FROM crawled_documents
         WHERE sync_status IN ('PENDING_UPSERT', 'FAILED')
@@ -239,6 +414,7 @@ def load_pending_documents_from_db(dsn: str | None = None) -> list[PreparedDocum
     """
     docs: list[PreparedDocument] = []
     with connect_db(dsn) as conn:
+        ensure_schema_once(conn)
         with conn.cursor() as cur:
             cur.execute(query)
             for row in cur.fetchall():
@@ -248,6 +424,10 @@ def load_pending_documents_from_db(dsn: str | None = None) -> list[PreparedDocum
                     subdomain,
                     doc_type,
                     title_raw,
+                    intro_raw,
+                    intro_segmented,
+                    inlink_text_raw,
+                    structured_search_text,
                     content_raw,
                     content_segmented,
                     content_hash,
@@ -256,8 +436,20 @@ def load_pending_documents_from_db(dsn: str | None = None) -> list[PreparedDocum
                     crawled_at,
                 ) = row
                 title_text = title_raw or ""
+                intro_text = intro_raw or ""
                 content_text = content_raw or ""
                 title_tok = normalize_and_tokenize(title_text)
+                if intro_segmented:
+                    seg_intro = intro_segmented
+                    ascii_intro = strip_vietnamese_diacritics(seg_intro)
+                elif intro_text:
+                    intro_tok = normalize_and_tokenize(intro_text)
+                    seg_intro = intro_tok.segmented
+                    ascii_intro = intro_tok.ascii
+                else:
+                    seg_intro = ""
+                    ascii_intro = ""
+
                 if content_segmented:
                     seg_content = content_segmented
                     ascii_content = strip_vietnamese_diacritics(seg_content)
@@ -282,6 +474,11 @@ def load_pending_documents_from_db(dsn: str | None = None) -> list[PreparedDocum
                         is_scanned=bool(is_scanned),
                         published_at=published_at,
                         crawled_at=crawled_at or datetime.now(timezone.utc),
+                        intro_raw=intro_text,
+                        intro_segmented=seg_intro,
+                        intro_ascii=ascii_intro,
+                        inlink_text_raw=inlink_text_raw or "",
+                        structured_search_text=structured_search_text or "",
                     )
                 )
     return docs
@@ -299,6 +496,7 @@ def update_sync_statuses(
         return
 
     with connect_db(dsn) as conn:
+        ensure_schema_once(conn)
         with conn.cursor() as cur:
             if synced_list:
                 cur.execute(
@@ -454,9 +652,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.input is None:
         parser.error("--input is required unless --sync-only is specified.")
 
-    docs = load_and_prepare_json(args.input, limit=args.limit)
+    docs, links = load_and_prepare_json_with_links(args.input, limit=args.limit)
     upserted = upsert_documents_to_db(docs)
-    print(f"Upserted {upserted} documents into PostgreSQL (PENDING_UPSERT).")
+    saved_links = save_document_links_to_db(links, source_doc_ids=[d.doc_id for d in docs])
+    print(
+        f"Upserted {upserted} documents and saved {saved_links} clean links into PostgreSQL (PENDING_UPSERT)."
+    )
 
     if args.db_only:
         return 0

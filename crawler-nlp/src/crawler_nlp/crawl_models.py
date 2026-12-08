@@ -86,6 +86,16 @@ class KnownUrlState:
 
 
 @dataclass(frozen=True, slots=True)
+class DocumentLinkPayload:
+    """Canonical outgoing link extracted from a crawled page."""
+
+    target_url: str
+    target_doc_id: str
+    anchor_text: str = ""
+    extended_text: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class CrawledPagePayload:
     """Extracted HTML (or text) page ready for PostgreSQL upsert and tokenization."""
 
@@ -101,6 +111,8 @@ class CrawledPagePayload:
     http_status: int = 200
     published_at: datetime | None = None
     crawled_at: datetime | None = None
+    sapo: str = ""
+    outlinks: tuple[DocumentLinkPayload, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +130,7 @@ class AttachmentDownloadPayload:
     last_modified: str | None = None
     http_status: int = 200
     crawled_at: datetime | None = None
+    extended_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +172,16 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
             "http_status": item.http_status,
             "published_at": _format_dt(item.published_at),
             "crawled_at": _format_dt(item.crawled_at),
+            "sapo": item.sapo,
+            "outlinks": [
+                {
+                    "target_url": link.target_url,
+                    "target_doc_id": link.target_doc_id,
+                    "anchor_text": link.anchor_text,
+                    "extended_text": link.extended_text,
+                }
+                for link in item.outlinks
+            ],
         }
     if isinstance(item, AttachmentDownloadPayload):
         return {
@@ -174,6 +197,7 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
             "last_modified": item.last_modified,
             "http_status": item.http_status,
             "crawled_at": _format_dt(item.crawled_at),
+            "extended_text": item.extended_text,
         }
     if isinstance(item, CrawlStatusEvent):
         return {
@@ -192,6 +216,17 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
     """Reconstruct a CrawlItem dataclass from a dictionary created by serialize_crawl_item."""
     kind = data.get("kind")
     if kind == "page":
+        raw_outlinks = data.get("outlinks") or ()
+        parsed_outlinks = tuple(
+            DocumentLinkPayload(
+                target_url=str(link["target_url"]),
+                target_doc_id=str(link["target_doc_id"]),
+                anchor_text=str(link.get("anchor_text") or ""),
+                extended_text=str(link.get("extended_text") or ""),
+            )
+            for link in raw_outlinks
+            if isinstance(link, Mapping) and link.get("target_url") and link.get("target_doc_id")
+        )
         return CrawledPagePayload(
             doc_id=str(data["doc_id"]),
             canonical_url=str(data["canonical_url"]),
@@ -205,6 +240,8 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             http_status=int(data["http_status"]),
             published_at=_parse_dt(data.get("published_at")),
             crawled_at=_parse_dt(data.get("crawled_at")),
+            sapo=str(data.get("sapo") or ""),
+            outlinks=parsed_outlinks,
         )
     if kind == "attachment":
         return AttachmentDownloadPayload(
@@ -219,6 +256,7 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             last_modified=data.get("last_modified"),
             http_status=int(data["http_status"]),
             crawled_at=_parse_dt(data.get("crawled_at")),
+            extended_text=str(data.get("extended_text") or ""),
         )
     if kind == "status_event":
         return CrawlStatusEvent(

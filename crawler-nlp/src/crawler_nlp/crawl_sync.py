@@ -15,6 +15,17 @@ from crawler_nlp.ingest_json import (
     load_pending_documents_from_db,
     sync_documents_to_search_service,
 )
+from crawler_nlp.link_processing import (
+    DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+    DocumentLinkRecord,
+    aggregate_inlink_texts,
+    build_three_part_document_fields,
+    extract_clean_links_from_source,
+    filter_boilerplate_links,
+    normalize_inline_text,
+    recover_sapo_from_intro,
+)
 from crawler_nlp.nlp import normalize_and_tokenize
 
 connect_db = _db_module.connect_db
@@ -75,16 +86,19 @@ def _use_db(
 ) -> Iterator[Any]:
     """Yield a DB connection; commit and close only when this helper opened it."""
     if conn is not None:
+        _db_module.ensure_schema_once(conn)
         yield conn
         return
 
     if conn_factory is not None:
         with _open_from_factory(conn_factory) as managed_conn:
+            _db_module.ensure_schema_once(managed_conn)
             yield managed_conn
         return
 
     connector = connect_db if connect_db is not _ORIG_CONNECT_DB else _db_module.connect_db
     with connector(dsn) as managed_conn:
+        _db_module.ensure_schema_once(managed_conn)
         yield managed_conn
         managed_conn.commit()
 
@@ -272,6 +286,10 @@ INSERT INTO crawled_documents (
     subdomain,
     doc_type,
     title_raw,
+    intro_raw,
+    intro_segmented,
+    inlink_text_raw,
+    structured_search_text,
     content_raw,
     content_segmented,
     etag,
@@ -285,13 +303,17 @@ INSERT INTO crawled_documents (
     crawled_at,
     updated_at
 ) VALUES (
-    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'PENDING_UPSERT', %s, %s, NOW()
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'PENDING_UPSERT', %s, %s, NOW()
 )
 ON CONFLICT (doc_id) DO UPDATE SET
     canonical_url = EXCLUDED.canonical_url,
     subdomain = EXCLUDED.subdomain,
     doc_type = EXCLUDED.doc_type,
     title_raw = EXCLUDED.title_raw,
+    intro_raw = EXCLUDED.intro_raw,
+    intro_segmented = EXCLUDED.intro_segmented,
+    inlink_text_raw = EXCLUDED.inlink_text_raw,
+    structured_search_text = EXCLUDED.structured_search_text,
     content_raw = EXCLUDED.content_raw,
     content_segmented = EXCLUDED.content_segmented,
     etag = EXCLUDED.etag,
@@ -305,6 +327,317 @@ ON CONFLICT (doc_id) DO UPDATE SET
     crawled_at = EXCLUDED.crawled_at,
     updated_at = NOW()
 """
+
+_INSERT_LINK_SQL = """
+INSERT INTO document_links (
+    source_doc_id,
+    target_doc_id,
+    target_url,
+    anchor_text,
+    extended_text
+) VALUES (%s, %s, %s, %s, %s)
+"""
+
+
+def _load_clean_inlink_texts(
+    cur: Any,
+    target_doc_ids: Sequence[str] | None = None,
+    *,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+) -> dict[str, str]:
+    clean_targets = (
+        sorted({doc_id.strip() for doc_id in target_doc_ids if doc_id and doc_id.strip()})
+        if target_doc_ids is not None
+        else None
+    )
+    if clean_targets is not None and not clean_targets:
+        return {}
+
+    cur.execute("SELECT COUNT(DISTINCT source_doc_id) FROM document_links")
+    total_row = cur.fetchone()
+    total_source_docs = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    if total_source_docs == 0:
+        return {}
+
+    if clean_targets is not None and total_source_docs < min_source_docs:
+        cur.execute(
+            """
+            SELECT source_doc_id, target_doc_id, target_url, anchor_text, extended_text
+            FROM document_links
+            WHERE target_doc_id = ANY(%s)
+            """,
+            (clean_targets,),
+        )
+    else:
+        cur.execute(
+            """
+            SELECT source_doc_id, target_doc_id, target_url, anchor_text, extended_text
+            FROM document_links
+            """
+        )
+
+    all_links = [
+        DocumentLinkRecord(
+            source_doc_id=str(row[0]).strip(),
+            target_doc_id=str(row[1]).strip() if row[1] else "",
+            target_url=str(row[2]).strip(),
+            anchor_text=str(row[3] or ""),
+            extended_text=str(row[4] or ""),
+        )
+        for row in cur.fetchall()
+        if row and row[0] and row[2]
+    ]
+    if not all_links:
+        return {}
+
+    filtered_links = filter_boilerplate_links(
+        all_links,
+        total_source_docs=total_source_docs,
+        max_doc_freq_ratio=max_doc_freq_ratio,
+        min_source_docs=min_source_docs,
+        apply_junk_filter=True,
+    )
+    if clean_targets is not None:
+        target_set = set(clean_targets)
+        filtered_links = [link for link in filtered_links if link.target_doc_id in target_set]
+    return aggregate_inlink_texts(filtered_links)
+
+
+def _refresh_inlinks_in_conn(
+    db_conn: Any,
+    target_doc_ids: Sequence[str] | None = None,
+    *,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+) -> int:
+    clean_targets: list[str] | None = None
+    if target_doc_ids is not None:
+        clean_targets = sorted({doc_id.strip() for doc_id in target_doc_ids if doc_id and doc_id.strip()})
+        if not clean_targets:
+            return 0
+
+    with db_conn.cursor() as cur:
+        if clean_targets is not None:
+            cur.execute(
+                """
+                SELECT doc_id, title_raw, intro_raw, intro_segmented, inlink_text_raw,
+                       structured_search_text, content_raw
+                FROM crawled_documents
+                WHERE doc_id = ANY(%s)
+                  AND sync_status NOT IN ('PENDING_DELETE', 'DELETED')
+                """,
+                (clean_targets,),
+            )
+        else:
+            cur.execute(
+                """
+                SELECT doc_id, title_raw, intro_raw, intro_segmented, inlink_text_raw,
+                       structured_search_text, content_raw
+                FROM crawled_documents
+                WHERE sync_status NOT IN ('PENDING_DELETE', 'DELETED')
+                  AND (
+                    (inlink_text_raw IS NOT NULL AND inlink_text_raw <> '')
+                    OR doc_id IN (
+                        SELECT DISTINCT target_doc_id
+                        FROM document_links
+                        WHERE target_doc_id IS NOT NULL
+                    )
+                  )
+                """
+            )
+        rows = cur.fetchall()
+        if not rows:
+            return 0
+
+        row_doc_ids = [str(row[0]).strip() for row in rows if row and row[0]]
+        new_inlinks = _load_clean_inlink_texts(
+            cur,
+            row_doc_ids,
+            max_doc_freq_ratio=max_doc_freq_ratio,
+            min_source_docs=min_source_docs,
+        )
+
+        updated_count = 0
+        for row in rows:
+            (
+                raw_doc_id,
+                title_raw,
+                intro_raw,
+                intro_segmented,
+                old_inlink_raw,
+                structured_search_text,
+                content_raw,
+            ) = row
+            clean_id = str(raw_doc_id).strip()
+            old_inlink = normalize_inline_text(old_inlink_raw or "")
+            new_inlink = new_inlinks.get(clean_id, "")
+            needs_backfill = bool(new_inlink) and (
+                intro_segmented is None or structured_search_text is None
+            )
+            if new_inlink == old_inlink and not needs_backfill:
+                continue
+
+            sapo = recover_sapo_from_intro(intro_raw, old_inlink)
+            existing_content = content_raw or ""
+            body_raw = (
+                ""
+                if (old_inlink and normalize_inline_text(existing_content) == old_inlink)
+                else existing_content
+            )
+            fields = build_three_part_document_fields(
+                title_raw=title_raw or "",
+                sapo=sapo,
+                body_raw=body_raw,
+                inlink_text_raw=new_inlink,
+                tokenizer=normalize_and_tokenize,
+            )
+            effective_content_raw = body_raw if body_raw.strip() else fields.content_raw
+            cur.execute(
+                """
+                UPDATE crawled_documents
+                SET intro_raw = %s,
+                    intro_segmented = %s,
+                    inlink_text_raw = %s,
+                    structured_search_text = %s,
+                    content_raw = %s,
+                    content_segmented = %s,
+                    sync_status = 'PENDING_UPSERT',
+                    updated_at = NOW()
+                WHERE doc_id = %s
+                """,
+                (
+                    fields.intro_raw,
+                    fields.intro_segmented,
+                    fields.inlink_text_raw,
+                    fields.structured_search_text,
+                    effective_content_raw,
+                    fields.content_segmented,
+                    clean_id,
+                ),
+            )
+            updated_count += 1
+        return updated_count
+
+
+def _save_document_links_in_conn(
+    db_conn: Any,
+    source_doc_id: str,
+    links: Sequence[Any],
+    *,
+    apply_noise_filter: bool = True,
+    refresh_targets: bool = True,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+) -> int:
+    clean_source_id = source_doc_id.strip()
+    if not clean_source_id:
+        raise ValueError("source_doc_id must not be blank")
+
+    clean_links = extract_clean_links_from_source(
+        clean_source_id,
+        links,
+        apply_junk_filter=apply_noise_filter,
+    )
+    new_sig = {
+        (link.target_doc_id, link.target_url, link.anchor_text, link.extended_text)
+        for link in clean_links
+    }
+
+    with db_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT target_doc_id, target_url, anchor_text, extended_text
+            FROM document_links
+            WHERE source_doc_id = %s
+            """,
+            (clean_source_id,),
+        )
+        existing_rows = cur.fetchall()
+        old_sig = {
+            (
+                str(r[0]).strip() if r[0] else "",
+                str(r[1]).strip(),
+                str(r[2] or ""),
+                str(r[3] or ""),
+            )
+            for r in existing_rows
+        }
+        if old_sig == new_sig:
+            return len(clean_links)
+
+        old_targets = {entry[0] for entry in old_sig if entry[0]}
+        cur.execute("DELETE FROM document_links WHERE source_doc_id = %s", (clean_source_id,))
+        if clean_links:
+            cur.executemany(
+                _INSERT_LINK_SQL,
+                [
+                    (
+                        link.source_doc_id,
+                        link.target_doc_id,
+                        link.target_url,
+                        link.anchor_text,
+                        link.extended_text,
+                    )
+                    for link in clean_links
+                ],
+            )
+
+    if refresh_targets:
+        affected_targets = sorted(old_targets | {link.target_doc_id for link in clean_links})
+        if affected_targets:
+            _refresh_inlinks_in_conn(
+                db_conn,
+                affected_targets,
+                max_doc_freq_ratio=max_doc_freq_ratio,
+                min_source_docs=min_source_docs,
+            )
+
+    return len(clean_links)
+
+
+def save_document_links(
+    source_doc_id: str,
+    links: Sequence[Any],
+    *,
+    apply_noise_filter: bool = True,
+    refresh_targets: bool = True,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+    dsn: str | None = None,
+    conn: Any | None = None,
+    conn_factory: Callable[[], Any] | None = None,
+) -> int:
+    """Idempotently replace outgoing links for source_doc_id and enrich targets."""
+    with _use_db(dsn=dsn, conn=conn, conn_factory=conn_factory) as db_conn:
+        return _save_document_links_in_conn(
+            db_conn,
+            source_doc_id,
+            links,
+            apply_noise_filter=apply_noise_filter,
+            refresh_targets=refresh_targets,
+            max_doc_freq_ratio=max_doc_freq_ratio,
+            min_source_docs=min_source_docs,
+        )
+
+
+def refresh_inlinks_for_documents(
+    target_doc_ids: Sequence[str] | None = None,
+    *,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+    dsn: str | None = None,
+    conn: Any | None = None,
+    conn_factory: Callable[[], Any] | None = None,
+) -> int:
+    """Recompute filtered inlink_text_raw and 3-part fields for target documents."""
+    with _use_db(dsn=dsn, conn=conn, conn_factory=conn_factory) as db_conn:
+        return _refresh_inlinks_in_conn(
+            db_conn,
+            target_doc_ids,
+            max_doc_freq_ratio=max_doc_freq_ratio,
+            min_source_docs=min_source_docs,
+        )
 
 
 def upsert_crawled_document(
@@ -322,6 +655,10 @@ def upsert_crawled_document(
     published_at: datetime | None = None,
     crawled_at: datetime | None = None,
     *,
+    sapo: str | None = None,
+    outlinks: Sequence[Any] | None = None,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
     dsn: str | None = None,
     conn: Any | None = None,
     conn_factory: Callable[[], Any] | None = None,
@@ -329,7 +666,8 @@ def upsert_crawled_document(
     """Persist a crawled document, skipping re-tokenization/sync if already SYNCED and unchanged.
 
     Returns 'UNCHANGED' if an existing SYNCED row matches content_hash; otherwise
-    tokenizes content_raw with PyVi, upserts as PENDING_UPSERT, and returns 'UPSERTED'.
+    enriches with incoming links, tokenizes 3-part fields with PyVi, upserts as
+    PENDING_UPSERT, and returns 'UPSERTED'.
     """
     clean_doc_id = doc_id.strip()
     clean_url = canonical_url.strip()
@@ -388,9 +726,33 @@ def upsert_crawled_document(
                             clean_doc_id,
                         ),
                     )
+                    if outlinks is not None:
+                        _save_document_links_in_conn(
+                            db_conn,
+                            clean_doc_id,
+                            outlinks,
+                            max_doc_freq_ratio=max_doc_freq_ratio,
+                            min_source_docs=min_source_docs,
+                        )
                     return "UNCHANGED"
 
-            tokenized = normalize_and_tokenize(content_raw or "")
+            inlink_map = _load_clean_inlink_texts(
+                cur,
+                [clean_doc_id],
+                max_doc_freq_ratio=max_doc_freq_ratio,
+                min_source_docs=min_source_docs,
+            )
+            inlink_text_raw = inlink_map.get(clean_doc_id, "")
+            effective_sapo = normalize_inline_text(sapo) if sapo is not None else ""
+            raw_body = content_raw or ""
+            fields = build_three_part_document_fields(
+                title_raw=title_raw or "",
+                sapo=effective_sapo,
+                body_raw=raw_body,
+                inlink_text_raw=inlink_text_raw,
+                tokenizer=normalize_and_tokenize,
+            )
+            effective_content_raw = raw_body if raw_body.strip() else fields.content_raw
             cur.execute(
                 _UPSERT_CRAWLED_DOC_SQL,
                 (
@@ -399,8 +761,12 @@ def upsert_crawled_document(
                     clean_subdomain,
                     clean_doc_type,
                     title_raw,
-                    content_raw,
-                    tokenized.segmented,
+                    fields.intro_raw,
+                    fields.intro_segmented,
+                    fields.inlink_text_raw,
+                    fields.structured_search_text,
+                    effective_content_raw,
+                    fields.content_segmented,
                     etag,
                     last_modified,
                     clean_hash,
@@ -410,7 +776,15 @@ def upsert_crawled_document(
                     effective_crawled_at,
                 ),
             )
-            return "UPSERTED"
+        if outlinks is not None:
+            _save_document_links_in_conn(
+                db_conn,
+                clean_doc_id,
+                outlinks,
+                max_doc_freq_ratio=max_doc_freq_ratio,
+                min_source_docs=min_source_docs,
+            )
+        return "UPSERTED"
 
 
 def record_not_modified(
@@ -723,6 +1097,12 @@ def sync_all_pending(
     )
 
     try:
+        refresh_inlinks_for_documents(
+            None,
+            dsn=dsn,
+            conn=conn,
+            conn_factory=conn_factory,
+        )
         with _bridge_ingest_db(conn=conn, conn_factory=conn_factory):
             pending_docs = load_pending_fn(dsn=dsn)
             if pending_docs:

@@ -15,10 +15,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Self, cast
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import scrapy
-from bs4 import BeautifulSoup, Comment
+from bs4 import BeautifulSoup, Comment, Tag
 from OpenSSL import SSL
 from scrapy import signals
 from scrapy.core.downloader.contextfactory import _ScrapyClientContextFactory
@@ -44,9 +44,16 @@ from crawler_nlp.crawl_models import (
     CrawledPagePayload,
     CrawlItem,
     CrawlStatusEvent,
+    DocumentLinkPayload,
     KnownUrlState,
     deserialize_crawl_item,
     serialize_crawl_item,
+)
+from crawler_nlp.link_processing import (
+    DEFAULT_MAX_EXTENDED_TEXT_CHARS,
+    bound_context_around_anchor,
+    normalize_inline_text,
+    safe_canonicalize_hust_url,
 )
 from crawler_nlp.url_utils import (
     DOCUMENT_EXTENSIONS,
@@ -69,6 +76,27 @@ _PEM_CERT_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _STRIP_TAGS: tuple[str, ...] = ("script", "style", "noscript", "template")
+_BOILERPLATE_CONTAINER_TAGS: frozenset[str] = frozenset({"nav", "header", "footer", "aside"})
+_BOILERPLATE_ARIA_ROLES: frozenset[str] = frozenset({"navigation", "banner", "contentinfo"})
+_TIGHT_CONTEXT_TAGS: frozenset[str] = frozenset(
+    {"p", "li", "td", "th", "dd", "dt", "blockquote", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6"}
+)
+_BLOCK_CONTEXT_TAGS: frozenset[str] = _TIGHT_CONTEXT_TAGS | frozenset({"div", "article", "section"})
+_SAPO_META_SELECTORS: tuple[tuple[str, str], ...] = (
+    ("name", "description"),
+    ("property", "og:description"),
+    ("name", "twitter:description"),
+    ("itemprop", "description"),
+)
+_SAPO_DOM_SELECTORS: tuple[str, ...] = (
+    ".hometext",
+    ".sapo",
+    ".article-sapo",
+    ".news-sapo",
+    ".entry-summary",
+    "p.lead",
+    "[itemprop='description']:not(meta)",
+)
 _PUBLISHED_META_SELECTORS: tuple[tuple[str, str], ...] = (
     ("property", "article:published_time"),
     ("name", "pubdate"),
@@ -151,6 +179,7 @@ def compute_content_hash(title_raw: str, content_raw: str) -> str:
 class ExtractedLink:
     url: str
     anchor_text: str
+    extended_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,10 +188,94 @@ class ExtractedHtml:
     content_raw: str
     published_at: datetime | None
     links: tuple[ExtractedLink, ...]
+    sapo: str = ""
+    outlinks: tuple[ExtractedLink, ...] = ()
+
+
+def _is_inside_boilerplate_container(tag: Tag) -> bool:
+    for node in (tag, *tag.parents):
+        if not isinstance(node, Tag):
+            continue
+        if (node.name or "").lower() in _BOILERPLATE_CONTAINER_TAGS:
+            return True
+        raw_role = node.get("role")
+        if raw_role:
+            roles = {part.strip().lower() for part in str(raw_role).split() if part.strip()}
+            if roles & _BOILERPLATE_ARIA_ROLES:
+                return True
+    return False
+
+
+def _extract_anchor_extended_text(anchor: Tag, anchor_text: str) -> str:
+    anchor_norm = normalize_inline_text(anchor_text).lower()
+    fallback_text = ""
+    for parent in anchor.parents:
+        if not isinstance(parent, Tag):
+            continue
+        tag_name = (parent.name or "").lower()
+        if tag_name in {"body", "html", "main"}:
+            break
+        if tag_name in _BOILERPLATE_CONTAINER_TAGS:
+            break
+        if tag_name not in _BLOCK_CONTEXT_TAGS:
+            continue
+
+        block_text = normalize_inline_text(parent.get_text(" ", strip=True))
+        if not block_text:
+            continue
+        if not fallback_text:
+            fallback_text = block_text
+
+        if len(block_text) > 600 and anchor_norm and anchor_norm in block_text.lower():
+            return bound_context_around_anchor(anchor_text, block_text, max_chars=DEFAULT_MAX_EXTENDED_TEXT_CHARS)
+
+        if block_text.lower() != anchor_norm and len(block_text) > len(anchor_text):
+            return bound_context_around_anchor(anchor_text, block_text, max_chars=DEFAULT_MAX_EXTENDED_TEXT_CHARS)
+
+        if tag_name in _TIGHT_CONTEXT_TAGS:
+            # Keep stepping one level up only when tight tag contains nothing beyond the anchor itself.
+            continue
+        break
+
+    return (
+        bound_context_around_anchor(anchor_text, fallback_text, max_chars=DEFAULT_MAX_EXTENDED_TEXT_CHARS)
+        if fallback_text
+        else ""
+    )
+
+
+def _extract_anchor_text(anchor: Tag) -> str:
+    text = " ".join(anchor.get_text(" ", strip=True).split())
+    if not text:
+        title_attr = str(anchor.get("title") or "").strip()
+        if title_attr:
+            text = " ".join(title_attr.split())
+        else:
+            img = anchor.find("img", alt=True)
+            if img:
+                text = " ".join(str(img.get("alt") or "").split())
+    return unicodedata.normalize("NFC", text)
+
+
+def _extract_sapo_from_soup(soup: BeautifulSoup) -> str:
+    for attr_name, attr_val in _SAPO_META_SELECTORS:
+        meta_tag = soup.find("meta", attrs={attr_name: re.compile(f"^{re.escape(attr_val)}$", re.IGNORECASE)})
+        if meta_tag and meta_tag.get("content"):
+            cleaned = normalize_inline_text(meta_tag["content"])
+            if cleaned:
+                return cleaned
+
+    for selector in _SAPO_DOM_SELECTORS:
+        for node in soup.select(selector):
+            if isinstance(node, Tag) and not _is_inside_boilerplate_container(node):
+                cleaned = normalize_inline_text(node.get_text(" ", strip=True))
+                if cleaned:
+                    return cleaned
+    return ""
 
 
 def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
-    """Extract clean title, visible text, publish date, and resolved links from HTML."""
+    """Extract clean title, sapo, visible text, publish date, and resolved links from HTML."""
     try:
         soup = BeautifulSoup(html, "lxml")
     except Exception:
@@ -179,28 +292,6 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
         time_tag = soup.find("time", attrs={"datetime": True})
         if time_tag:
             published_at = _parse_iso_datetime(str(time_tag["datetime"]))
-
-    links_by_url: dict[str, str] = {}
-    for anchor in soup.find_all("a", href=True):
-        href = str(anchor.get("href") or "").strip()
-        if not href or href.startswith(("mailto:", "javascript:", "tel:", "data:")):
-            continue
-        from urllib.parse import urljoin
-
-        resolved = urljoin(base_url, href)
-        text = " ".join(anchor.get_text(" ", strip=True).split())
-        if not text:
-            title_attr = str(anchor.get("title") or "").strip()
-            if title_attr:
-                text = " ".join(title_attr.split())
-            else:
-                img = anchor.find("img", alt=True)
-                if img:
-                    text = " ".join(str(img.get("alt") or "").split())
-        text = unicodedata.normalize("NFC", text)
-        existing = links_by_url.get(resolved)
-        if existing is None or (not existing and text):
-            links_by_url[resolved] = text
 
     title_raw = ""
     if soup.title and soup.title.string:
@@ -222,16 +313,64 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
         comment.extract()
 
+    sapo = _extract_sapo_from_soup(soup)
+
+    canon_base_url = ""
+    try:
+        canon_base_url = canonicalize_url(base_url)
+    except ValueError:
+        canon_base_url = ""
+
+    links_by_url: dict[str, ExtractedLink] = {}
+    outlinks: list[ExtractedLink] = []
+    seen_outlinks: set[tuple[str, str, str]] = set()
+
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.lower().startswith(("mailto:", "javascript:", "tel:", "data:", "whatsapp:", "about:")):
+            continue
+
+        resolved = urljoin(base_url, href)
+        text = _extract_anchor_text(anchor)
+        in_boilerplate = _is_inside_boilerplate_container(anchor)
+        extended_text = "" if in_boilerplate else _extract_anchor_extended_text(anchor, text)
+
+        existing = links_by_url.get(resolved)
+        if existing is None or (not existing.anchor_text and text) or (not existing.extended_text and extended_text):
+            links_by_url[resolved] = ExtractedLink(
+                url=resolved,
+                anchor_text=text or (existing.anchor_text if existing else ""),
+                extended_text=extended_text or (existing.extended_text if existing else ""),
+            )
+
+        if in_boilerplate:
+            continue
+        canon_target = safe_canonicalize_hust_url(resolved)
+        if canon_target is None or (canon_base_url and canon_target == canon_base_url):
+            continue
+        out_sig = (canon_target, text.lower(), extended_text.lower())
+        if out_sig in seen_outlinks:
+            continue
+        seen_outlinks.add(out_sig)
+        outlinks.append(
+            ExtractedLink(
+                url=canon_target,
+                anchor_text=text,
+                extended_text=extended_text,
+            )
+        )
+
     root = soup.body if soup.body is not None else soup
     content_raw = " ".join(root.get_text(" ", strip=True).split())
     content_raw = unicodedata.normalize("NFC", content_raw)
 
-    links = tuple(ExtractedLink(url=u, anchor_text=a) for u, a in links_by_url.items())
     return ExtractedHtml(
         title_raw=title_raw,
         content_raw=content_raw,
         published_at=published_at,
-        links=links,
+        links=tuple(links_by_url.values()),
+        sapo=sapo,
+        outlinks=tuple(outlinks),
     )
 
 
@@ -511,6 +650,7 @@ class HustSpider(scrapy.Spider):
         *,
         priority: int | None = None,
         anchor_text: str = "",
+        extended_text: str = "",
         force_playwright: bool | None = None,
         dont_filter: bool = False,
         include_conditional_headers: bool = True,
@@ -551,6 +691,7 @@ class HustSpider(scrapy.Spider):
         meta: dict[str, Any] = {
             "handle_httpstatus_all": True,
             "anchor_text": anchor_text,
+            "extended_text": extended_text,
         }
         if is_attachment:
             meta["download_maxsize"] = self.crawler_settings.max_attachment_bytes
@@ -611,7 +752,11 @@ class HustSpider(scrapy.Spider):
             if canon in seen_canonical:
                 continue
             seen_canonical.add(canon)
-            req = self._build_request(canon, anchor_text=link.anchor_text)
+            req = self._build_request(
+                canon,
+                anchor_text=link.anchor_text,
+                extended_text=link.extended_text,
+            )
             if req is not None:
                 requests.append(req)
         return requests
@@ -703,6 +848,9 @@ class HustSpider(scrapy.Spider):
             anchor_text = unicodedata.normalize(
                 "NFC", str(response.meta.get("anchor_text") or "").strip()
             )
+            extended_text = unicodedata.normalize(
+                "NFC", str(response.meta.get("extended_text") or "").strip()
+            )
             yield self._emit(
                 AttachmentDownloadPayload(
                     doc_id=doc_id,
@@ -716,6 +864,7 @@ class HustSpider(scrapy.Spider):
                     last_modified=last_modified,
                     http_status=response.status,
                     crawled_at=crawled_at,
+                    extended_text=extended_text,
                 )
             )
             return
@@ -726,6 +875,15 @@ class HustSpider(scrapy.Spider):
             else response.body.decode("utf-8", errors="replace")
         )
         extracted = extract_html_content(html_text, base_url=canonical_url)
+        outlinks = tuple(
+            DocumentLinkPayload(
+                target_url=link.url,
+                target_doc_id=compute_doc_id(link.url),
+                anchor_text=link.anchor_text,
+                extended_text=link.extended_text,
+            )
+            for link in extracted.outlinks
+        )
         payload = CrawledPagePayload(
             doc_id=doc_id,
             canonical_url=canonical_url,
@@ -739,6 +897,8 @@ class HustSpider(scrapy.Spider):
             http_status=response.status,
             published_at=extracted.published_at,
             crawled_at=crawled_at,
+            sapo=extracted.sapo,
+            outlinks=outlinks,
         )
 
         is_thin_static = len(extracted.content_raw.strip()) < PLAYWRIGHT_FALLBACK_MIN_CHARS
