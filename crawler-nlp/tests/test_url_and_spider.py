@@ -36,6 +36,7 @@ from crawler_nlp.crawl_models import (
 from crawler_nlp.spider import (
     ATTACHMENT_PRIORITY,
     HTML_PRIORITY,
+    SEED_PRIORITY,
     HustClientContextFactory,
     HustRequestFingerprinter,
     HustSpider,
@@ -479,6 +480,7 @@ def test_spider_async_start_conditional_headers_and_selective_playwright() -> No
     }
 
     main_req = by_url["https://hust.edu.vn/"]
+    assert main_req.priority == SEED_PRIORITY
     assert main_req.headers.get(b"If-None-Match") == b'"etag-1"'
     assert main_req.headers.get(b"If-Modified-Since") == b"Tue, 08 Dec 2026 00:00:00 GMT"
     assert not main_req.meta.get("playwright")
@@ -549,6 +551,51 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     cancel_fail = Failure(DownloadCancelledError("Received 500 bytes which is larger than download max size (100)"))
     cancel_fail.request = oversized_req  # type: ignore[attr-defined]
     assert list(spider.handle_error(cancel_fail)) == []
+
+    # headers_received signal via PyDispatcher robustApply must not raise TypeError
+    from scrapy import signals
+    from scrapy.crawler import Crawler
+    from scrapy.exceptions import StopDownload
+    from scrapy.http.headers import Headers
+
+    custom_settings = CrawlerSettings(max_attachment_bytes=100)
+    crawler = Crawler(HustSpider, build_scrapy_settings(custom_settings))
+    bound_spider = HustSpider.from_crawler(crawler, settings=custom_settings)
+    res_ok = crawler.signals.send_catch_log(
+        signal=signals.headers_received,
+        request=Request("https://hust.edu.vn/files/ok.pdf"),
+        headers=Headers({b"Content-Type": b"application/pdf"}),
+        body_length=50,
+        spider=bound_spider,
+    )
+    assert all(r[1] is None for r in res_ok)
+
+    res_big = crawler.signals.send_catch_log(
+        signal=signals.headers_received,
+        request=Request("https://hust.edu.vn/files/huge.pdf"),
+        headers=Headers({b"Content-Type": b"application/pdf"}),
+        body_length=500,
+        spider=bound_spider,
+    )
+    assert any(isinstance(r[1], Failure) and isinstance(r[1].value, StopDownload) for r in res_big)
+
+    res_img = crawler.signals.send_catch_log(
+        signal=signals.headers_received,
+        request=Request("https://hust.edu.vn/img/logo"),
+        headers=Headers({b"Content-Type": b"image/png"}),
+        body_length=50,
+        spider=bound_spider,
+    )
+    assert any(isinstance(r[1], Failure) and isinstance(r[1].value, StopDownload) for r in res_img)
+
+    res_redirect = crawler.signals.send_catch_log(
+        signal=signals.headers_received,
+        request=Request("https://hust.edu.vn/redirect"),
+        headers=Headers({b"Location": b"https://hust.edu.vn/next", b"Content-Type": b"application/json"}),
+        body_length=0,
+        spider=bound_spider,
+    )
+    assert all(r[1] is None for r in res_redirect)
 
     # Real network failure emits transient_failure
     net_req = Request("https://hust.edu.vn/timeout")
@@ -856,6 +903,7 @@ def test_run_spider_collect_e2e_repeated_cycles_robots_priorities_and_events() -
         # Check Scrapy settings builder output
         scrapy_cfg = build_scrapy_settings(settings, enable_playwright=True)
         assert scrapy_cfg["ROBOTSTXT_OBEY"] is True
+        assert scrapy_cfg["SCHEDULER_PRIORITY_QUEUE"] == "scrapy.pqueues.ScrapyPriorityQueue"
         assert scrapy_cfg["CLOSESPIDER_PAGECOUNT"] == 8
         assert scrapy_cfg["DEPTH_LIMIT"] == 2
         assert scrapy_cfg["DOWNLOAD_DELAY"] == 0.0

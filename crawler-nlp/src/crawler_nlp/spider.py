@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Self, cast
+from urllib.parse import urlsplit
 
 import scrapy
 from bs4 import BeautifulSoup, Comment
@@ -61,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 PLAYWRIGHT_FALLBACK_MIN_CHARS = 200
 ATTACHMENT_PRIORITY = 10
+SEED_PRIORITY = 5
 HTML_PRIORITY = 0
 _PEM_CERT_BLOCK_RE = re.compile(
     r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----",
@@ -76,8 +78,17 @@ _PUBLISHED_META_SELECTORS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _decode_header(headers: Mapping[bytes, Any], name: str, max_len: int | None = None) -> str | None:
+def _decode_header(headers: Mapping[Any, Any], name: str, max_len: int | None = None) -> str | None:
     raw = headers.get(name)
+    if raw is None:
+        raw = headers.get(name.encode("latin-1"))
+    if raw is None:
+        lowered = name.lower()
+        for key, val in headers.items():
+            key_str = key.decode("latin-1", errors="ignore") if isinstance(key, bytes) else str(key)
+            if key_str.lower() == lowered:
+                raw = val
+                break
     if raw is None:
         return None
     if isinstance(raw, bytes):
@@ -426,13 +437,20 @@ class HustSpider(scrapy.Spider):
 
     def _on_headers_received(
         self,
-        *,
         request: Request,
-        headers: Mapping[bytes, Any],
+        headers: Mapping[Any, Any],
         body_length: int,
-        spider: scrapy.Spider,
+        spider: scrapy.Spider | None = None,
+        **_: Any,
     ) -> None:
-        if spider is not self or request.meta.get("is_robotstxt_request"):
+        active_spider = spider if spider is not None else self
+        if (
+            active_spider is not self
+            or request.meta.get("is_robotstxt_request")
+            or request.meta.get("dont_obey_robotstxt")
+            or urlsplit(request.url).path == "/robots.txt"
+            or _decode_header(headers, "Location") is not None
+        ):
             return
 
         content_type = _decode_header(headers, "Content-Type")
@@ -569,7 +587,13 @@ class HustSpider(scrapy.Spider):
             if canon in seen:
                 continue
             seen.add(canon)
-            req = self._build_request(canon, dont_filter=True)
+            seed_doc_type = detect_doc_type(canon)
+            seed_priority = (
+                ATTACHMENT_PRIORITY
+                if seed_doc_type in DOCUMENT_EXTENSIONS
+                else SEED_PRIORITY
+            )
+            req = self._build_request(canon, priority=seed_priority, dont_filter=True)
             if req is not None:
                 yield req
 
@@ -807,7 +831,15 @@ class HustSpider(scrapy.Spider):
 class HustScopeDownloaderMiddleware:
     """Enforce URL domain scope before any HTTP request (including redirects) is sent."""
 
-    def process_request(self, request: Request, spider: scrapy.Spider) -> None:
+    def __init__(self, crawler: Crawler | None = None) -> None:
+        self._crawler = crawler
+
+    @classmethod
+    def from_crawler(cls, crawler: Crawler) -> Self:
+        return cls(crawler)
+
+    def process_request(self, request: Request) -> None:
+        spider = self._crawler.spider if self._crawler is not None else None
         if isinstance(spider, HustSpider) and not spider.is_url_in_scope(request.url):
             raise IgnoreRequest(f"Off-scope URL blocked: {request.url}")
 
@@ -835,6 +867,7 @@ def build_scrapy_settings(
         "TELNETCONSOLE_ENABLED": False,
         "LOG_LEVEL": log_level,
         "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
+        "SCHEDULER_PRIORITY_QUEUE": "scrapy.pqueues.ScrapyPriorityQueue",
         "REQUEST_FINGERPRINTER_CLASS": "crawler_nlp.spider.HustRequestFingerprinter",
         "DOWNLOADER_CLIENTCONTEXTFACTORY": "crawler_nlp.spider.HustClientContextFactory",
         "DOWNLOADER_MIDDLEWARES": {
