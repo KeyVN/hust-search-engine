@@ -103,7 +103,7 @@ class PrfIntegrationTest {
     @BeforeEach
     void setupCorpus() throws Exception {
         crawlerNlpClient.clearCache();
-        indexService.deleteBatch(List.of("doc-prf-1", "doc-prf-2", "doc-noise-1", "doc-noise-2", "doc-noise-3"));
+        indexService.deleteBatch(List.of("doc-prf-1", "doc-prf-2", "doc-prf-intro", "doc-noise-1", "doc-noise-2", "doc-noise-3"));
 
         // 5 docs total: "bách_khoa" appears in 4/5 docs (df/N = 0.8 > 0.5 -> must be filtered out by PRF!)
         // doc-prf-1 has học_bổng + trợ_cấp + điểm_rèn_luyện + khuyến_khích + 2025 + a
@@ -175,6 +175,43 @@ class PrfIntegrationTest {
                 .andExpect(jsonPath("$.debug.prfTerms", not(hasItem("bách_khoa"))))
                 .andExpect(jsonPath("$.debug.prfTerms", not(hasItem("2025"))))
                 .andExpect(jsonPath("$.debug.prfTerms", not(hasItem("a"))));
+    }
+
+    @Test
+    void prfPass2MatchesIntroFieldAndHighlightsIntroSnippet() throws Exception {
+        Map<String, Object> introDoc = doc(
+                "doc-prf-intro",
+                "Thông báo hỗ trợ sinh viên",
+                "thông_báo hỗ_trợ sinh_viên",
+                "thong_bao ho_tro sinh_vien",
+                "Nội dung hướng dẫn nộp hồ sơ trực tuyến.",
+                "nội_dung hướng_dẫn nộp hồ_sơ trực_tuyến",
+                "noi_dung huong_dan nop ho_so truc_tuyen"
+        );
+        introDoc.put("intro_raw", "Liên kết giới thiệu tiêu chí điểm rèn luyện và mức khuyến khích.");
+        introDoc.put("intro_segmented", "liên_kết giới_thiệu tiêu_chí điểm_rèn_luyện và mức khuyến_khích");
+        introDoc.put("intro_ascii", "lien_ket gioi_thieu tieu_chi diem_ren_luyen va muc khuyen_khich");
+
+        mockMvc.perform(post("/internal/documents/batch")
+                        .header(InternalApiKeyValidator.HEADER_NAME, TEST_API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("documents", List.of(introDoc)))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.indexed").value(1));
+
+        try {
+            mockMvc.perform(get("/api/search")
+                            .param("q", "học bổng")
+                            .param("useSynonyms", "true")
+                            .param("usePrf", "true")
+                            .param("prfK", "5")
+                            .param("prfM", "5"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.totalHits").value(3))
+                    .andExpect(jsonPath("$.items[*].docId", hasItem("doc-prf-intro")));
+        } finally {
+            indexService.deleteBatch(List.of("doc-prf-intro"));
+        }
     }
 
     private Map<String, Object> doc(

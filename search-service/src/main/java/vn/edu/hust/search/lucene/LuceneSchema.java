@@ -12,6 +12,7 @@ import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.util.BytesRef;
 import vn.edu.hust.search.dto.BatchDocumentItem;
+import vn.edu.hust.search.util.VietnameseTextNormalizer;
 
 import java.text.Normalizer;
 
@@ -29,11 +30,14 @@ public final class LuceneSchema {
     public static final String CRAWLED_AT = "crawled_at";
 
     public static final String TITLE = "title";
+    public static final String INTRO = "intro";
     public static final String CONTENT = "content";
     public static final String TITLE_ASCII = "title_ascii";
+    public static final String INTRO_ASCII = "intro_ascii";
     public static final String CONTENT_ASCII = "content_ascii";
 
     public static final String TITLE_RAW = "title_raw";
+    public static final String INTRO_RAW = "intro_raw";
     public static final String CONTENT_RAW = "content_raw";
 
     public static final FieldType CONTENT_FIELD_TYPE;
@@ -88,18 +92,29 @@ public final class LuceneSchema {
         }
 
         String titleRaw = normalizeNfc(item.titleRaw());
+        String introRaw = normalizeNfc(item.introRaw());
         String contentRaw = normalizeNfc(item.contentRaw());
         String titleSegmented = normalizeNfc(nonBlankOrFallback(item.titleSegmented(), titleRaw));
+        String introSegmented = normalizeNfc(nonBlankOrFallback(item.introSegmented(), introRaw));
         String contentSegmented = normalizeNfc(nonBlankOrFallback(item.contentSegmented(), contentRaw));
         String titleAscii = normalizeNfc(nullToEmpty(item.titleAscii()));
+        String introAscii = (item.introAscii() != null && !item.introAscii().isBlank())
+                ? normalizeNfc(item.introAscii())
+                : (!introSegmented.isBlank()
+                    ? VietnameseTextNormalizer.stripDiacritics(introSegmented)
+                    : "");
         String contentAscii = normalizeNfc(nullToEmpty(item.contentAscii()));
 
         doc.add(new TextField(TITLE, titleSegmented, Field.Store.NO));
-        doc.add(new Field(CONTENT, contentSegmented, CONTENT_FIELD_TYPE));
         doc.add(new TextField(TITLE_ASCII, titleAscii, Field.Store.NO));
-        doc.add(new TextField(CONTENT_ASCII, contentAscii, Field.Store.NO));
-
         doc.add(new StoredField(TITLE_RAW, titleRaw));
+
+        doc.add(new TextField(INTRO, introSegmented, Field.Store.NO));
+        doc.add(new TextField(INTRO_ASCII, introAscii, Field.Store.NO));
+        doc.add(new StoredField(INTRO_RAW, introRaw));
+
+        doc.add(new Field(CONTENT, contentSegmented, CONTENT_FIELD_TYPE));
+        doc.add(new TextField(CONTENT_ASCII, contentAscii, Field.Store.NO));
         doc.add(new StoredField(CONTENT_RAW, contentRaw));
 
         return doc;

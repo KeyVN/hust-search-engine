@@ -18,6 +18,46 @@ public record BatchDocumentItem(
         @JsonProperty("content_ascii") String contentAscii,
         @JsonProperty("is_scanned") Boolean isScanned,
         @JsonProperty("published_at") Long publishedAt,
-        @JsonProperty("crawled_at") Long crawledAt
+        @JsonProperty("crawled_at") Long crawledAt,
+        @JsonProperty("intro_raw") String introRaw,
+        @JsonProperty("intro_segmented") String introSegmented,
+        @JsonProperty("intro_ascii") String introAscii
 ) {
+    /**
+     * Backward-compatible 13-argument constructor for callers omitting intro fields.
+     */
+    public BatchDocumentItem(
+            String docId,
+            String url,
+            String subdomain,
+            String docType,
+            String titleRaw,
+            String titleSegmented,
+            String titleAscii,
+            String contentRaw,
+            String contentSegmented,
+            String contentAscii,
+            Boolean isScanned,
+            Long publishedAt,
+            Long crawledAt
+    ) {
+        this(
+                docId,
+                url,
+                subdomain,
+                docType,
+                titleRaw,
+                titleSegmented,
+                titleAscii,
+                contentRaw,
+                contentSegmented,
+                contentAscii,
+                isScanned,
+                publishedAt,
+                crawledAt,
+                null,
+                null,
+                null
+        );
+    }
 }
