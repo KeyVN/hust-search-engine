@@ -64,7 +64,7 @@ class InternalDocumentControllerTest {
 
     @BeforeEach
     void cleanIndex() {
-        indexService.deleteBatch(List.of("doc-1", "doc-2", "doc-3"));
+        indexService.deleteBatch(List.of("doc-1", "doc-2", "doc-3", "doc-intro-only"));
     }
 
     @Test
@@ -128,6 +128,7 @@ class InternalDocumentControllerTest {
 
             Document stored = searcher.getIndexReader().storedFields().document(luceneDocId);
             assertThat(stored.get(LuceneSchema.TITLE_RAW)).isEqualTo("Thông báo học bổng khuyến khích học tập");
+            assertThat(stored.get(LuceneSchema.INTRO_RAW)).isEmpty();
             assertThat(stored.get(LuceneSchema.SUBDOMAIN)).isEqualTo("ctsv.hust.edu.vn");
 
             Terms termVector = searcher.getIndexReader().termVectors().get(luceneDocId, LuceneSchema.CONTENT);
@@ -186,6 +187,32 @@ class InternalDocumentControllerTest {
                 .andExpect(jsonPath("$.deleted").value(1));
 
         assertThat(indexService.getDocCount()).isEqualTo(0L);
+    }
+
+    @Test
+    void upsertsIntroFieldsAndAppliesFallbackToIntroAndIntroAscii() throws Exception {
+        Map<String, Object> docWithIntroRawOnly = new HashMap<>(sampleDoc("doc-intro-only"));
+        docWithIntroRawOnly.put("intro_raw", "Giới thiệu học bổng khuyến khích");
+        docWithIntroRawOnly.put("intro_segmented", "");
+
+        mockMvc.perform(post("/internal/documents/batch")
+                        .header(InternalApiKeyValidator.HEADER_NAME, TEST_API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("documents", List.of(docWithIntroRawOnly)))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.indexed").value(1));
+
+        indexService.executeWithSearcher(searcher -> {
+            TopDocs introMatch = searcher.search(new TermQuery(new Term(LuceneSchema.INTRO, "bổng")), 5);
+            assertThat(introMatch.totalHits.value()).isEqualTo(1L);
+
+            TopDocs introAsciiMatch = searcher.search(new TermQuery(new Term(LuceneSchema.INTRO_ASCII, "bong")), 5);
+            assertThat(introAsciiMatch.totalHits.value()).isEqualTo(1L);
+
+            Document stored = searcher.getIndexReader().storedFields().document(introMatch.scoreDocs[0].doc);
+            assertThat(stored.get(LuceneSchema.INTRO_RAW)).isEqualTo("Giới thiệu học bổng khuyến khích");
+            return null;
+        });
     }
 
     private Map<String, Object> sampleDoc(String docId) {

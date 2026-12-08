@@ -173,10 +173,16 @@ class SearchControllerTest {
                 .andExpect(jsonPath("$.totalHits").value(2))
                 .andExpect(jsonPath("$.items[0].docId").value("doc-hb-title"))
                 .andExpect(jsonPath("$.items[1].docId").value("doc-hb-content"))
+                .andExpect(jsonPath("$.items[0].titleHighlighted", containsString("<mark>Học bổng</mark>")))
+                .andExpect(jsonPath("$.items[0].titleHighlighted", containsString("<mark>Bách khoa</mark>")))
+                .andExpect(jsonPath("$.items[0].introSnippet").value(""))
                 .andExpect(jsonPath("$.items[0].snippet", containsString("<mark>học bổng</mark>")))
                 .andExpect(jsonPath("$.items[0].snippet", not(containsString("_"))))
                 .andExpect(jsonPath("$.debug.segmentedQuery").value("học_bổng bách_khoa"))
-                .andExpect(jsonPath("$.debug.tokenizerFallback").value(false));
+                .andExpect(jsonPath("$.debug.tokenizerFallback").value(false))
+                .andExpect(jsonPath("$.debug.fieldBoosts.title").value(3.0))
+                .andExpect(jsonPath("$.debug.fieldBoosts.intro").value(1.8))
+                .andExpect(jsonPath("$.debug.fieldBoosts.content").value(1.0));
 
         // Second identical query should hit LRU cache and not call /tokenize again
         int callsAfterFirst = TOKENIZE_CALL_COUNT.get();

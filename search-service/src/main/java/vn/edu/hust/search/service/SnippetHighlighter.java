@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Generates clean, XSS-safe highlighted snippets from content_raw using <mark> tags.
+ * Generates clean, XSS-safe highlighted snippets from raw text fields using <mark> tags.
  * Matches both accented Vietnamese terms and diacritic-free queries without ever exposing
  * PyVi underscore compound tokens.
  */
@@ -20,11 +20,20 @@ public class SnippetHighlighter {
     private static final int SNIPPET_LENGTH = 240;
 
     public String buildSnippet(String contentRaw, List<String> queryTerms) {
-        if (contentRaw == null || contentRaw.isBlank()) {
+        return buildSnippet(contentRaw, queryTerms, SNIPPET_LENGTH);
+    }
+
+    public String highlightFull(String raw, List<String> queryTerms) {
+        return buildSnippet(raw, queryTerms, Integer.MAX_VALUE);
+    }
+
+    public String buildSnippet(String raw, List<String> queryTerms, int maxLength) {
+        if (raw == null || raw.isBlank()) {
             return "";
         }
 
-        String normalizedRaw = VietnameseTextNormalizer.normalizeNfc(contentRaw)
+        int effectiveMaxLength = maxLength <= 0 ? SNIPPET_LENGTH : maxLength;
+        String normalizedRaw = VietnameseTextNormalizer.normalizeNfc(raw)
                 .replaceAll("\\s+", " ")
                 .trim();
         if (normalizedRaw.isEmpty()) {
@@ -33,7 +42,7 @@ public class SnippetHighlighter {
 
         List<String> normalizedPhrases = prepareSearchPhrases(queryTerms);
         if (normalizedPhrases.isEmpty()) {
-            return truncatePlain(normalizedRaw);
+            return truncatePlain(normalizedRaw, effectiveMaxLength);
         }
 
         // Build 1-to-1 length-preserving lowercase ASCII projection of normalizedRaw
@@ -45,15 +54,15 @@ public class SnippetHighlighter {
 
         List<int[]> matches = findMatches(asciiContent, normalizedPhrases);
         if (matches.isEmpty()) {
-            return truncatePlain(normalizedRaw);
+            return truncatePlain(normalizedRaw, effectiveMaxLength);
         }
 
         List<int[]> merged = mergeIntervals(matches);
-        int[] window = selectBestWindow(normalizedRaw, merged);
+        int[] window = selectBestWindow(normalizedRaw, merged, effectiveMaxLength);
         int winStart = window[0];
         int winEnd = window[1];
 
-        StringBuilder html = new StringBuilder(SNIPPET_LENGTH + 64);
+        StringBuilder html = new StringBuilder(Math.min(normalizedRaw.length(), effectiveMaxLength) + 64);
         if (winStart > 0) {
             html.append("...");
         }
@@ -141,17 +150,17 @@ public class SnippetHighlighter {
         return merged;
     }
 
-    private int[] selectBestWindow(String text, List<int[]> merged) {
+    private int[] selectBestWindow(String text, List<int[]> merged, int maxLength) {
         int len = text.length();
-        if (len <= SNIPPET_LENGTH) {
+        if (len <= maxLength) {
             return new int[]{0, len};
         }
 
         int bestStart = 0;
         int bestScore = -1;
         for (int[] span : merged) {
-            int candidateStart = Math.max(0, span[0] - SNIPPET_LENGTH / 4);
-            int candidateEnd = Math.min(len, candidateStart + SNIPPET_LENGTH);
+            int candidateStart = Math.max(0, span[0] - maxLength / 4);
+            int candidateEnd = (int) Math.min((long) len, (long) candidateStart + maxLength);
             int count = 0;
             for (int[] other : merged) {
                 if (other[0] >= candidateStart && other[1] <= candidateEnd) {
@@ -165,7 +174,8 @@ public class SnippetHighlighter {
         }
 
         int winStart = adjustStartToWordBoundary(text, bestStart);
-        int winEnd = adjustEndToWordBoundary(text, Math.min(len, winStart + SNIPPET_LENGTH));
+        int rawEnd = (int) Math.min((long) len, (long) winStart + maxLength);
+        int winEnd = adjustEndToWordBoundary(text, rawEnd);
         return new int[]{winStart, winEnd};
     }
 
@@ -191,11 +201,11 @@ public class SnippetHighlighter {
         return end;
     }
 
-    private String truncatePlain(String text) {
-        if (text.length() <= SNIPPET_LENGTH) {
+    private String truncatePlain(String text, int maxLength) {
+        if (text.length() <= maxLength) {
             return escapeHtml(text);
         }
-        int end = adjustEndToWordBoundary(text, SNIPPET_LENGTH);
+        int end = adjustEndToWordBoundary(text, maxLength);
         return escapeHtml(text.substring(0, end)) + "...";
     }
 

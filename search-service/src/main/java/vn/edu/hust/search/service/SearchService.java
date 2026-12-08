@@ -32,8 +32,10 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -41,17 +43,20 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Core search service implementing multi-field BM25 ranking, diacritic-free fallback,
+ * Core search service implementing 3-part multi-field BM25 ranking, diacritic-free fallback,
  * metadata filtering, pagination, facet aggregation, and snippet highlighting.
  */
 @Service
 public class SearchService {
 
     private static final float BOOST_TITLE = 3.0f;
-    private static final float BOOST_CONTENT = 1.0f;
     private static final float BOOST_TITLE_ASCII = 1.2f;
+    private static final float BOOST_INTRO = 1.8f;
+    private static final float BOOST_INTRO_ASCII = 0.7f;
+    private static final float BOOST_CONTENT = 1.0f;
     private static final float BOOST_CONTENT_ASCII = 0.4f;
     private static final float BOOST_SYNONYM = 0.5f;
+    private static final Map<String, Float> FIELD_BOOSTS = createFieldBoosts();
 
     private final LuceneIndexService indexService;
     private final CrawlerNlpClient crawlerNlpClient;
@@ -156,7 +161,8 @@ public class SearchService {
                     tokenized.ascii(),
                     expandedSynonyms,
                     prfTerms,
-                    tokenized.fallback()
+                    tokenized.fallback(),
+                    FIELD_BOOSTS
             )
                     : null;
 
@@ -269,11 +275,13 @@ public class SearchService {
 
         if (!queryTokens.isEmpty()) {
             root.add(buildFieldBoostQuery(LuceneSchema.TITLE, queryTokens, BOOST_TITLE), BooleanClause.Occur.SHOULD);
+            root.add(buildFieldBoostQuery(LuceneSchema.INTRO, queryTokens, BOOST_INTRO), BooleanClause.Occur.SHOULD);
             root.add(buildFieldBoostQuery(LuceneSchema.CONTENT, queryTokens, BOOST_CONTENT), BooleanClause.Occur.SHOULD);
         }
 
         if (!asciiTokens.isEmpty()) {
             root.add(buildFieldBoostQuery(LuceneSchema.TITLE_ASCII, asciiTokens, BOOST_TITLE_ASCII), BooleanClause.Occur.SHOULD);
+            root.add(buildFieldBoostQuery(LuceneSchema.INTRO_ASCII, asciiTokens, BOOST_INTRO_ASCII), BooleanClause.Occur.SHOULD);
             root.add(buildFieldBoostQuery(LuceneSchema.CONTENT_ASCII, asciiTokens, BOOST_CONTENT_ASCII), BooleanClause.Occur.SHOULD);
         }
 
@@ -382,8 +390,11 @@ public class SearchService {
 
     private SearchResponse.SearchResultItem toResultItem(Document doc, float score, List<String> highlightTerms) {
         String titleRaw = doc.get(LuceneSchema.TITLE_RAW);
+        String introRaw = doc.get(LuceneSchema.INTRO_RAW);
         String contentRaw = doc.get(LuceneSchema.CONTENT_RAW);
         String snippet = snippetHighlighter.buildSnippet(contentRaw, highlightTerms);
+        String introSnippet = snippetHighlighter.buildSnippet(introRaw, highlightTerms);
+        String titleHighlighted = snippetHighlighter.highlightFull(titleRaw, highlightTerms);
 
         return new SearchResponse.SearchResultItem(
                 doc.get(LuceneSchema.DOC_ID),
@@ -395,8 +406,21 @@ public class SearchService {
                 score,
                 readStoredLong(doc, LuceneSchema.PUBLISHED_AT),
                 readStoredLong(doc, LuceneSchema.CRAWLED_AT),
-                Boolean.parseBoolean(doc.get(LuceneSchema.IS_SCANNED))
+                Boolean.parseBoolean(doc.get(LuceneSchema.IS_SCANNED)),
+                introSnippet,
+                titleHighlighted
         );
+    }
+
+    private static Map<String, Float> createFieldBoosts() {
+        Map<String, Float> boosts = new LinkedHashMap<>();
+        boosts.put(LuceneSchema.TITLE, BOOST_TITLE);
+        boosts.put(LuceneSchema.TITLE_ASCII, BOOST_TITLE_ASCII);
+        boosts.put(LuceneSchema.INTRO, BOOST_INTRO);
+        boosts.put(LuceneSchema.INTRO_ASCII, BOOST_INTRO_ASCII);
+        boosts.put(LuceneSchema.CONTENT, BOOST_CONTENT);
+        boosts.put(LuceneSchema.CONTENT_ASCII, BOOST_CONTENT_ASCII);
+        return Collections.unmodifiableMap(boosts);
     }
 
     private Long readStoredLong(Document doc, String fieldName) {
