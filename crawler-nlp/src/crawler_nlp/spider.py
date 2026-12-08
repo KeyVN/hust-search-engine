@@ -366,6 +366,23 @@ class HustClientContextFactory(_ScrapyClientContextFactory):
         return cast("ClientTLSOptions", creator)
 
 
+def _normalize_known_urls(
+    known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None,
+) -> dict[str, KnownUrlState]:
+    normalized: dict[str, KnownUrlState] = {}
+    if not known_urls:
+        return normalized
+    for raw_key, raw_state in known_urls.items():
+        state = (
+            raw_state
+            if isinstance(raw_state, KnownUrlState)
+            else KnownUrlState.from_mapping(raw_state, canonical_url=raw_key)
+        )
+        canon_key = canonicalize_url(state.canonical_url or raw_key)
+        normalized[canon_key] = state
+    return normalized
+
+
 class HustSpider(scrapy.Spider):
     """Scrapy 2.13+ async spider with selective Playwright rendering and attachment prioritization."""
 
@@ -387,17 +404,7 @@ class HustSpider(scrapy.Spider):
             tuple(seeds) if seeds is not None else self.crawler_settings.seed_urls
         )
 
-        normalized_known: dict[str, KnownUrlState] = {}
-        if known_urls:
-            for raw_key, raw_state in known_urls.items():
-                state = (
-                    raw_state
-                    if isinstance(raw_state, KnownUrlState)
-                    else KnownUrlState.from_mapping(raw_state)
-                )
-                canon_key = canonicalize_url(state.canonical_url or raw_key)
-                normalized_known[canon_key] = state
-        self.known_urls: dict[str, KnownUrlState] = normalized_known
+        self.known_urls: dict[str, KnownUrlState] = _normalize_known_urls(known_urls)
 
         self.allow_hosts: frozenset[str] = frozenset(
             h.strip().lower() for h in (allow_hosts or ()) if h and h.strip()
@@ -896,15 +903,10 @@ def run_spider_collect(
     timeout_seconds: float | None = None,
 ) -> tuple[list[CrawlItem], int]:
     """Execute a crawl cycle in an isolated Python subprocess so repeated runs never hit ReactorNotRestartable."""
-    serialized_known: dict[str, dict[str, Any]] = {}
-    if known_urls:
-        for url_key, state in known_urls.items():
-            model = (
-                state
-                if isinstance(state, KnownUrlState)
-                else KnownUrlState.from_mapping(state)
-            )
-            serialized_known[url_key] = model.to_dict()
+    serialized_known: dict[str, dict[str, Any]] = {
+        url_key: model.to_dict()
+        for url_key, model in _normalize_known_urls(known_urls).items()
+    }
 
     payload = {
         "settings": settings.to_dict(),

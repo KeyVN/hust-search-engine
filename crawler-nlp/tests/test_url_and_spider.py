@@ -365,6 +365,25 @@ def test_crawl_models_contracts_and_serialization_roundtrip() -> None:
     )
     assert state.etag == '"v1"'
 
+    # Compatibility with crawl_sync.load_known_url_states() (canonical_url as outer dict key)
+    state_from_key = KnownUrlState.from_mapping(
+        {
+            "doc_id": "a" * 64,
+            "etag": '"v1"',
+            "last_modified": "Mon, 07 Dec 2026 00:00:00 GMT",
+            "content_hash": "b" * 64,
+            "consecutive_failures": 1,
+            "sync_status": "SYNCED",
+        },
+        canonical_url="https://hust.edu.vn/",
+    )
+    assert state_from_key == state
+
+    with pytest.raises(KeyError):
+        KnownUrlState.from_mapping({"doc_id": "a" * 64})
+    with pytest.raises(ValueError):
+        KnownUrlState.from_mapping({"doc_id": "a" * 64}, canonical_url="   ")
+
     page = CrawledPagePayload(
         doc_id="a" * 64,
         canonical_url="https://hust.edu.vn/",
@@ -422,13 +441,16 @@ def test_crawl_models_contracts_and_serialization_roundtrip() -> None:
 
 
 def test_spider_async_start_conditional_headers_and_selective_playwright() -> None:
+    # Exact dict shape returned by crawl_sync.load_known_url_states() (without inner canonical_url)
     known = {
-        "https://hust.edu.vn/": KnownUrlState(
-            doc_id=compute_doc_id("https://hust.edu.vn/"),
-            canonical_url="https://hust.edu.vn/",
-            etag='"etag-1"',
-            last_modified="Tue, 08 Dec 2026 00:00:00 GMT",
-        )
+        "https://hust.edu.vn/": {
+            "doc_id": compute_doc_id("https://hust.edu.vn/"),
+            "etag": '"etag-1"',
+            "last_modified": "Tue, 08 Dec 2026 00:00:00 GMT",
+            "content_hash": "b" * 64,
+            "consecutive_failures": 0,
+            "sync_status": "SYNCED",
+        }
     }
     settings = CrawlerSettings()
     spider = HustSpider(
@@ -768,10 +790,10 @@ def test_run_spider_collect_e2e_repeated_cycles_robots_priorities_and_events() -
             concurrent_requests=2,
             max_attachment_bytes=128,
         )
+        # Exact dict shape returned by crawl_sync.load_known_url_states() (without inner canonical_url)
         known_urls = {
             f"{base_url}/unchanged": {
                 "doc_id": compute_doc_id(f"{base_url}/unchanged"),
-                "canonical_url": f"{base_url}/unchanged",
                 "etag": '"unchanged-v1"',
                 "last_modified": None,
                 "content_hash": None,

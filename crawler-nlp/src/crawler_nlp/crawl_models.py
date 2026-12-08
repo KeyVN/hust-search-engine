@@ -42,11 +42,26 @@ class KnownUrlState:
     sync_status: str = "SYNCED"
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> KnownUrlState:
+    def from_mapping(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        canonical_url: str | None = None,
+    ) -> KnownUrlState:
         """Build KnownUrlState from a database row mapping or serialized dict."""
+        if "canonical_url" in data and data["canonical_url"] is not None:
+            resolved_url = str(data["canonical_url"]).strip()
+        elif canonical_url is not None:
+            resolved_url = canonical_url.strip()
+        else:
+            raise KeyError("canonical_url")
+
+        if not resolved_url:
+            raise ValueError("canonical_url must not be empty")
+
         return cls(
             doc_id=str(data["doc_id"]).strip(),
-            canonical_url=str(data["canonical_url"]),
+            canonical_url=resolved_url,
             etag=data.get("etag"),
             last_modified=data.get("last_modified"),
             content_hash=(
