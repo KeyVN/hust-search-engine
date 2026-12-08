@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS crawled_documents (
     subdomain VARCHAR(255) NOT NULL,
     doc_type VARCHAR(16) NOT NULL CHECK (doc_type IN ('html', 'pdf', 'docx', 'doc', 'xlsx', 'pptx', 'txt')),
     title_raw TEXT,
+    intro_raw TEXT,
+    intro_segmented TEXT,
+    inlink_text_raw TEXT,
+    structured_search_text TEXT,
     content_raw TEXT,
     content_segmented TEXT,
     etag VARCHAR(255),
@@ -39,3 +43,22 @@ CREATE TABLE IF NOT EXISTS crawl_runs (
     docs_deleted INT NOT NULL DEFAULT 0 CHECK (docs_deleted >= 0),
     errors_count INT NOT NULL DEFAULT 0 CHECK (errors_count >= 0)
 );
+
+CREATE TABLE IF NOT EXISTS document_links (
+    id BIGSERIAL PRIMARY KEY,
+    source_doc_id CHAR(64) NOT NULL,
+    target_doc_id CHAR(64),
+    target_url TEXT NOT NULL,
+    anchor_text TEXT,
+    extended_text TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_document_links_source_doc_id
+    ON document_links (source_doc_id);
+
+CREATE INDEX IF NOT EXISTS idx_document_links_target_doc_id
+    ON document_links (target_doc_id);
+
+CREATE INDEX IF NOT EXISTS idx_document_links_target_url
+    ON document_links (target_url);
