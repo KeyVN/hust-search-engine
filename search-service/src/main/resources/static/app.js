@@ -16,6 +16,31 @@
     debugOpen: false
   };
 
+  const DEFAULT_FIELD_BOOSTS = {
+    title: 3.0,
+    title_ascii: 1.2,
+    intro: 1.8,
+    intro_ascii: 0.7,
+    content: 1.0,
+    content_ascii: 0.4
+  };
+
+  const BM25_FIELD_GROUPS = [
+    { partTag: 'Phần 1', label: 'Tiêu đề', accented: 'title', ascii: 'title_ascii' },
+    { partTag: 'Phần 2', label: 'Giới thiệu / Liên kết', accented: 'intro', ascii: 'intro_ascii' },
+    { partTag: 'Phần 3', label: 'Nội dung văn bản', accented: 'content', ascii: 'content_ascii' }
+  ];
+
+  const HTML_ENTITY_MAP = {
+    '&amp;': '&',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&#x27;': "'",
+    '&apos;': "'"
+  };
+
   let state = { ...DEFAULT_STATE };
   let facetsData = { subdomains: [], docTypes: [] };
   let activeAbortController = null;
@@ -65,6 +90,7 @@
     debugAscii: document.getElementById('debug-ascii'),
     debugSynonyms: document.getElementById('debug-synonyms'),
     debugPrfTerms: document.getElementById('debug-prf-terms'),
+    debugFieldBoosts: document.getElementById('debug-field-boosts'),
 
     welcomeState: document.getElementById('welcome-state'),
     loadingState: document.getElementById('loading-state'),
@@ -122,6 +148,30 @@
     return '#';
   }
 
+  function hasNonEmptyText(val) {
+    return typeof val === 'string' && val.trim().length > 0;
+  }
+
+  function decodeBasicHtmlEntities(text) {
+    return String(text).replace(/&(?:amp|lt|gt|quot|#39|#x27|apos);/gi, (entity) => {
+      return HTML_ENTITY_MAP[entity.toLowerCase()] || entity;
+    });
+  }
+
+  function formatBoostWeight(rawValue, fallbackValue) {
+    const parsed = rawValue === null || rawValue === undefined || rawValue === '' ? NaN : Number(rawValue);
+    const effective = Number.isFinite(parsed) && parsed >= 0 ? parsed : fallbackValue;
+    return Number.isInteger(effective) ? effective.toFixed(1) : String(Number(effective.toFixed(2)));
+  }
+
+  function setStatusMessage(container, className, text) {
+    container.textContent = '';
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = text;
+    container.appendChild(span);
+  }
+
   /**
    * XSS-safe snippet renderer:
    * Only allows <mark> and </mark> tags; all other HTML is rendered as literal text nodes.
@@ -153,7 +203,7 @@
         continue;
       }
 
-      const textNode = document.createTextNode(part);
+      const textNode = document.createTextNode(decodeBasicHtmlEntities(part));
       if (inMark && currentMarkEl) {
         currentMarkEl.appendChild(textNode);
       } else {
@@ -333,7 +383,7 @@
       };
       renderFacets();
     } catch (_) {
-      el.doctypeFacetList.innerHTML = '<span class="muted-text">Không tải được bộ lọc</span>';
+      setStatusMessage(el.doctypeFacetList, 'muted-text', 'Không tải được bộ lọc');
     }
   }
 
@@ -421,7 +471,7 @@
   function renderFacets() {
     // Subdomain <select>
     const prevValue = state.subdomain;
-    el.filterSubdomain.innerHTML = '';
+    el.filterSubdomain.textContent = '';
     const defaultOpt = document.createElement('option');
     defaultOpt.value = '';
     defaultOpt.textContent = 'Tất cả tên miền *.hust.edu.vn';
@@ -443,7 +493,7 @@
     el.filterSubdomain.value = prevValue;
 
     // Top subdomains clickable list
-    el.subdomainFacetList.innerHTML = '';
+    el.subdomainFacetList.textContent = '';
     facetsData.subdomains.slice(0, 8).forEach(({ value, count }) => {
       const li = document.createElement('li');
       const btn = document.createElement('button');
@@ -473,7 +523,7 @@
     });
 
     // DocType chips
-    el.doctypeFacetList.innerHTML = '';
+    el.doctypeFacetList.textContent = '';
     if (facetsData.docTypes.length === 0) {
       const span = document.createElement('span');
       span.className = 'muted-text';
@@ -516,7 +566,7 @@
   }
 
   function renderActiveFilters() {
-    el.activeFilters.innerHTML = '';
+    el.activeFilters.textContent = '';
     const tags = [];
     if (state.subdomain) {
       tags.push({ label: `Tên miền: ${state.subdomain}`, clear: () => { state.subdomain = ''; } });
@@ -552,6 +602,65 @@
     });
   }
 
+  function createBoostRow(kindLabel, fieldName, weightText, isAscii) {
+    const row = document.createElement('div');
+    row.className = 'debug-boost-row';
+
+    const fieldWrap = document.createElement('span');
+    fieldWrap.className = 'debug-boost-field';
+    fieldWrap.appendChild(document.createTextNode(kindLabel));
+
+    const codeEl = document.createElement('code');
+    codeEl.textContent = fieldName;
+    fieldWrap.appendChild(codeEl);
+
+    const valueEl = document.createElement('span');
+    valueEl.className = isAscii ? 'debug-boost-value ascii' : 'debug-boost-value';
+    valueEl.textContent = `^${weightText}`;
+
+    row.append(fieldWrap, valueEl);
+    return row;
+  }
+
+  function renderFieldBoosts(rawBoosts) {
+    if (!el.debugFieldBoosts) return;
+    el.debugFieldBoosts.textContent = '';
+
+    const boosts = rawBoosts && typeof rawBoosts === 'object' ? rawBoosts : {};
+
+    BM25_FIELD_GROUPS.forEach((group) => {
+      const card = document.createElement('div');
+      card.className = 'debug-boost-card';
+
+      const head = document.createElement('div');
+      head.className = 'debug-boost-head';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'debug-boost-title';
+      titleEl.textContent = group.label;
+
+      const tagEl = document.createElement('span');
+      tagEl.className = 'debug-boost-tag';
+      tagEl.textContent = group.partTag;
+
+      head.append(titleEl, tagEl);
+
+      const rows = document.createElement('div');
+      rows.className = 'debug-boost-rows';
+
+      const accentedVal = formatBoostWeight(boosts[group.accented], DEFAULT_FIELD_BOOSTS[group.accented]);
+      const asciiVal = formatBoostWeight(boosts[group.ascii], DEFAULT_FIELD_BOOSTS[group.ascii]);
+
+      rows.append(
+        createBoostRow('Có dấu', group.accented, accentedVal, false),
+        createBoostRow('Không dấu', group.ascii, asciiVal, true)
+      );
+
+      card.append(head, rows);
+      el.debugFieldBoosts.appendChild(card);
+    });
+  }
+
   function renderDebugPanel(debug) {
     const info = debug || {};
     const fallback = Boolean(info.tokenizerFallback);
@@ -565,10 +674,11 @@
 
     renderTokenList(el.debugSynonyms, info.expandedSynonyms, 'synonym', state.useSynonyms ? 'Không có từ đồng nghĩa khớp' : 'Mở rộng đồng nghĩa đang tắt');
     renderTokenList(el.debugPrfTerms, info.prfTerms, 'prf', state.usePrf ? 'Không trích xuất được thuật ngữ PRF' : 'PRF đang tắt');
+    renderFieldBoosts(info.fieldBoosts);
   }
 
   function renderTokenList(container, tokens, variant, emptyLabel) {
-    container.innerHTML = '';
+    container.textContent = '';
     const list = Array.isArray(tokens) ? tokens.filter(Boolean) : [];
     if (list.length === 0) {
       const span = document.createElement('span');
@@ -593,7 +703,7 @@
     const items = Array.isArray(data.items) ? data.items : [];
 
     // Summary
-    el.resultsSummary.innerHTML = '';
+    el.resultsSummary.textContent = '';
     const strongHits = document.createElement('strong');
     strongHits.textContent = formatNumber(totalHits);
     const strongMs = document.createElement('strong');
@@ -607,7 +717,7 @@
       return;
     }
 
-    el.resultsList.innerHTML = '';
+    el.resultsList.textContent = '';
     items.forEach((item) => {
       el.resultsList.appendChild(buildResultCard(item));
     });
@@ -660,7 +770,7 @@
 
     li.appendChild(metaTop);
 
-    // Title link
+    // Part 1: Highlighted title (fallback to plain title/URL)
     const safeHref = sanitizeUrl(item.url);
     const h3 = document.createElement('h3');
     h3.className = 'result-title';
@@ -668,7 +778,11 @@
     link.href = safeHref;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    link.textContent = item.title || item.url || '(Không có tiêu đề)';
+    if (hasNonEmptyText(item.titleHighlighted)) {
+      link.appendChild(buildSafeSnippetFragment(item.titleHighlighted));
+    } else {
+      link.textContent = item.title || item.url || '(Không có tiêu đề)';
+    }
     h3.appendChild(link);
     li.appendChild(h3);
 
@@ -681,12 +795,32 @@
       li.appendChild(urlSpan);
     }
 
-    // XSS-safe highlighted snippet
-    if (item.snippet) {
-      const p = document.createElement('p');
-      p.className = 'result-snippet';
-      p.appendChild(buildSafeSnippetFragment(item.snippet));
-      li.appendChild(p);
+    // Part 2 & 3: Intro/Inlink snippet and main content snippet
+    const hasIntro = hasNonEmptyText(item.introSnippet);
+    const hasSnippet = hasNonEmptyText(item.snippet);
+    if (hasIntro || hasSnippet) {
+      const sections = document.createElement('div');
+      sections.className = 'result-sections';
+
+      if (hasIntro) {
+        sections.appendChild(createResultSection({
+          sectionClass: 'result-intro',
+          snippetClass: 'result-intro-snippet',
+          label: 'Giới thiệu & Liên kết trỏ tới',
+          rawText: item.introSnippet
+        }));
+      }
+
+      if (hasSnippet) {
+        sections.appendChild(createResultSection({
+          sectionClass: 'result-content',
+          snippetClass: 'result-content-snippet',
+          label: hasIntro ? 'Nội dung văn bản' : '',
+          rawText: item.snippet
+        }));
+      }
+
+      li.appendChild(sections);
     }
 
     // Dates footer
@@ -711,8 +845,26 @@
     return li;
   }
 
+  function createResultSection({ sectionClass, snippetClass, label, rawText }) {
+    const section = document.createElement('div');
+    section.className = `result-section ${sectionClass}`;
+
+    if (label) {
+      const labelEl = document.createElement('span');
+      labelEl.className = 'result-section-label';
+      labelEl.textContent = label;
+      section.appendChild(labelEl);
+    }
+
+    const p = document.createElement('p');
+    p.className = snippetClass ? `result-snippet ${snippetClass}` : 'result-snippet';
+    p.appendChild(buildSafeSnippetFragment(rawText));
+    section.appendChild(p);
+    return section;
+  }
+
   function renderPagination(totalHits, currentPage, pageSize) {
-    el.pagination.innerHTML = '';
+    el.pagination.textContent = '';
     const totalPages = Math.ceil(totalHits / Math.max(1, pageSize));
     if (totalPages <= 1) {
       el.pagination.hidden = true;
