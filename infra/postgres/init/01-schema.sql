@@ -62,3 +62,49 @@ CREATE INDEX IF NOT EXISTS idx_document_links_target_doc_id
 
 CREATE INDEX IF NOT EXISTS idx_document_links_target_url
     ON document_links (target_url);
+
+CREATE TABLE IF NOT EXISTS discovered_subdomains (
+    subdomain VARCHAR(255) PRIMARY KEY,
+    base_url TEXT NOT NULL,
+    discovery_source VARCHAR(64) NOT NULL,
+    is_alive BOOLEAN NOT NULL DEFAULT TRUE,
+    http_status INT,
+    requires_insecure_ssl BOOLEAN NOT NULL DEFAULT FALSE,
+    is_spa BOOLEAN NOT NULL DEFAULT FALSE,
+    has_sitemap BOOLEAN NOT NULL DEFAULT FALSE,
+    last_probed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovered_subdomains_alive
+    ON discovered_subdomains (is_alive);
+
+CREATE TABLE IF NOT EXISTS crawl_frontier (
+    doc_id CHAR(64) PRIMARY KEY,
+    canonical_url TEXT UNIQUE NOT NULL,
+    subdomain VARCHAR(255) NOT NULL,
+    depth INT NOT NULL DEFAULT 0 CHECK (depth >= 0),
+    priority INT NOT NULL DEFAULT 0,
+    discovery_source VARCHAR(32) NOT NULL DEFAULT 'seed',
+    status VARCHAR(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'LEASED', 'DONE', 'FAILED', 'SKIPPED')),
+    leased_by VARCHAR(128),
+    lease_expires_at TIMESTAMPTZ,
+    retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_crawl_frontier_status_subdomain_priority
+    ON crawl_frontier (status, subdomain, priority DESC, depth ASC, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_crawl_frontier_pending_pick
+    ON crawl_frontier (subdomain, priority DESC, depth ASC, created_at ASC)
+    WHERE status = 'PENDING';
+
+CREATE INDEX IF NOT EXISTS idx_crawl_frontier_lease_expires
+    ON crawl_frontier (status, lease_expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_crawl_frontier_subdomain_status
+    ON crawl_frontier (subdomain, status);

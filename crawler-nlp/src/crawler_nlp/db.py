@@ -7,7 +7,69 @@ from typing import Any, Iterator
 
 import psycopg
 
-SCHEMA_MIGRATION_STATEMENTS: tuple[str, ...] = (
+FRONTIER_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS discovered_subdomains (
+        subdomain VARCHAR(255) PRIMARY KEY,
+        base_url TEXT NOT NULL,
+        discovery_source VARCHAR(64) NOT NULL,
+        is_alive BOOLEAN NOT NULL DEFAULT TRUE,
+        http_status INT,
+        requires_insecure_ssl BOOLEAN NOT NULL DEFAULT FALSE,
+        is_spa BOOLEAN NOT NULL DEFAULT FALSE,
+        has_sitemap BOOLEAN NOT NULL DEFAULT FALSE,
+        last_probed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS base_url TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS discovery_source VARCHAR(64) NOT NULL DEFAULT 'seed'",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS is_alive BOOLEAN NOT NULL DEFAULT TRUE",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS http_status INT",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS requires_insecure_ssl BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS is_spa BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS has_sitemap BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS last_probed_at TIMESTAMPTZ",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ",
+    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS idx_discovered_subdomains_alive ON discovered_subdomains (is_alive)",
+    """
+    CREATE TABLE IF NOT EXISTS crawl_frontier (
+        doc_id CHAR(64) PRIMARY KEY,
+        canonical_url TEXT UNIQUE NOT NULL,
+        subdomain VARCHAR(255) NOT NULL,
+        depth INT NOT NULL DEFAULT 0 CHECK (depth >= 0),
+        priority INT NOT NULL DEFAULT 0,
+        discovery_source VARCHAR(32) NOT NULL DEFAULT 'seed',
+        status VARCHAR(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'LEASED', 'DONE', 'FAILED', 'SKIPPED')),
+        leased_by VARCHAR(128),
+        lease_expires_at TIMESTAMPTZ,
+        retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+        last_error TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS canonical_url TEXT",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS subdomain VARCHAR(255) NOT NULL DEFAULT ''",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS depth INT NOT NULL DEFAULT 0 CHECK (depth >= 0)",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS discovery_source VARCHAR(32) NOT NULL DEFAULT 'seed'",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'LEASED', 'DONE', 'FAILED', 'SKIPPED'))",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS leased_by VARCHAR(128)",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0)",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS last_error TEXT",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ",
+    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
+    "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_status_subdomain_priority ON crawl_frontier (status, subdomain, priority DESC, depth ASC, created_at ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_pending_pick ON crawl_frontier (subdomain, priority DESC, depth ASC, created_at ASC) WHERE status = 'PENDING'",
+    "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_lease_expires ON crawl_frontier (status, lease_expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_subdomain_status ON crawl_frontier (subdomain, status)",
+)
+
+_CORE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS crawled_documents (
         doc_id CHAR(64) PRIMARY KEY,
@@ -68,6 +130,11 @@ SCHEMA_MIGRATION_STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS structured_search_text TEXT",
 )
 
+SCHEMA_MIGRATION_STATEMENTS: tuple[str, ...] = (
+    *_CORE_SCHEMA_STATEMENTS,
+    *FRONTIER_SCHEMA_STATEMENTS,
+)
+
 _MIGRATED_CONNECTIONS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
@@ -104,26 +171,51 @@ def _unwrap_connection(conn: Any) -> Any:
     return conn
 
 
-def _apply_migrations(conn: Any) -> None:
+def _execute_statements(
+    conn: Any,
+    statements: tuple[str, ...],
+    *,
+    mark_migrated: bool = False,
+) -> None:
     with conn.cursor() as cur:
-        for stmt in SCHEMA_MIGRATION_STATEMENTS:
+        for stmt in statements:
             cur.execute(stmt)
-    raw_conn = _unwrap_connection(conn)
-    try:
-        _MIGRATED_CONNECTIONS.add(raw_conn)
-    except TypeError:
-        pass
+    if mark_migrated:
+        raw_conn = _unwrap_connection(conn)
+        try:
+            _MIGRATED_CONNECTIONS.add(raw_conn)
+        except TypeError:
+            pass
 
 
-def ensure_schema(conn: Any | None = None, *, dsn: str | None = None) -> None:
-    """Idempotently apply PostgreSQL schema additions for links and 3-part search fields."""
+def _apply_migrations(conn: Any) -> None:
+    _execute_statements(conn, SCHEMA_MIGRATION_STATEMENTS, mark_migrated=True)
+
+
+def _run_schema_statements(
+    statements: tuple[str, ...],
+    conn: Any | None = None,
+    *,
+    dsn: str | None = None,
+    mark_migrated: bool = False,
+) -> None:
     if conn is not None:
-        _apply_migrations(conn)
+        _execute_statements(conn, statements, mark_migrated=mark_migrated)
         return
 
     with connect_db(dsn) as managed_conn:
-        _apply_migrations(managed_conn)
+        _execute_statements(managed_conn, statements, mark_migrated=mark_migrated)
         managed_conn.commit()
+
+
+def ensure_schema(conn: Any | None = None, *, dsn: str | None = None) -> None:
+    """Idempotently apply PostgreSQL schema for documents, links, and crawl frontier."""
+    _run_schema_statements(SCHEMA_MIGRATION_STATEMENTS, conn, dsn=dsn, mark_migrated=True)
+
+
+def ensure_frontier_schema(conn: Any | None = None, *, dsn: str | None = None) -> None:
+    """Idempotently create and migrate discovered_subdomains and crawl_frontier schema."""
+    _run_schema_statements(FRONTIER_SCHEMA_STATEMENTS, conn, dsn=dsn, mark_migrated=False)
 
 
 def ensure_schema_once(conn: Any) -> None:
