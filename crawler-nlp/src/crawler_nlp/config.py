@@ -60,6 +60,20 @@ def _parse_bool(raw: str | None, default: bool, name: str) -> bool:
     raise ValueError(f"Invalid boolean for {name}: {raw!r}")
 
 
+def _dict_int(data: Mapping[str, Any], key: str, default: int) -> int:
+    val = data.get(key, default)
+    return default if val is None else int(val)
+
+
+def _dict_bool(data: Mapping[str, Any], key: str, default: bool) -> bool:
+    val = data.get(key, default)
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return _parse_bool(val, default, key)
+    return bool(val)
+
+
 @dataclass(frozen=True, slots=True)
 class CrawlerSettings:
     """Configuration for the HUST Scrapy/Playwright crawler and sync scheduler."""
@@ -79,6 +93,13 @@ class CrawlerSettings:
     seed_urls: tuple[str, ...] = DEFAULT_SEED_URLS
     crawl_interval_minutes: int = 360
     enable_scheduler: bool = False
+    global_concurrent_requests: int = 32
+    per_domain_concurrent_requests: int = 3
+    max_pages_per_subdomain: int = 500
+    crawl_workers: int = 4
+    tika_concurrency: int = 6
+    wave_size: int = 400
+    allow_insecure_ssl_fallback_hust: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "spa_domains", _normalize_domains(self.spa_domains))
@@ -91,6 +112,18 @@ class CrawlerSettings:
         if self.custom_ca_bundle is not None:
             cleaned = self.custom_ca_bundle.strip()
             object.__setattr__(self, "custom_ca_bundle", cleaned or None)
+
+        for field_name, min_value in (
+            ("global_concurrent_requests", 1),
+            ("per_domain_concurrent_requests", 1),
+            ("max_pages_per_subdomain", 0),
+            ("crawl_workers", 1),
+            ("tika_concurrency", 1),
+            ("wave_size", 1),
+        ):
+            value = getattr(self, field_name)
+            if value < min_value:
+                raise ValueError(f"{field_name} must be >= {min_value}, got {value}")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> CrawlerSettings:
@@ -151,6 +184,35 @@ class CrawlerSettings:
             enable_scheduler=_parse_bool(
                 source.get("ENABLE_SCHEDULER"), False, "ENABLE_SCHEDULER"
             ),
+            global_concurrent_requests=_parse_int(
+                source.get("GLOBAL_CONCURRENT_REQUESTS"),
+                32,
+                "GLOBAL_CONCURRENT_REQUESTS",
+            ),
+            per_domain_concurrent_requests=_parse_int(
+                source.get("PER_DOMAIN_CONCURRENT_REQUESTS"),
+                3,
+                "PER_DOMAIN_CONCURRENT_REQUESTS",
+            ),
+            max_pages_per_subdomain=_parse_int(
+                source.get("MAX_PAGES_PER_SUBDOMAIN"),
+                500,
+                "MAX_PAGES_PER_SUBDOMAIN",
+            ),
+            crawl_workers=_parse_int(
+                source.get("CRAWL_WORKERS"), 4, "CRAWL_WORKERS"
+            ),
+            tika_concurrency=_parse_int(
+                source.get("TIKA_CONCURRENCY"), 6, "TIKA_CONCURRENCY"
+            ),
+            wave_size=_parse_int(
+                source.get("WAVE_SIZE"), 400, "WAVE_SIZE"
+            ),
+            allow_insecure_ssl_fallback_hust=_parse_bool(
+                source.get("ALLOW_INSECURE_SSL_FALLBACK_HUST"),
+                True,
+                "ALLOW_INSECURE_SSL_FALLBACK_HUST",
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -171,6 +233,13 @@ class CrawlerSettings:
             "seed_urls": list(self.seed_urls),
             "crawl_interval_minutes": self.crawl_interval_minutes,
             "enable_scheduler": self.enable_scheduler,
+            "global_concurrent_requests": self.global_concurrent_requests,
+            "per_domain_concurrent_requests": self.per_domain_concurrent_requests,
+            "max_pages_per_subdomain": self.max_pages_per_subdomain,
+            "crawl_workers": self.crawl_workers,
+            "tika_concurrency": self.tika_concurrency,
+            "wave_size": self.wave_size,
+            "allow_insecure_ssl_fallback_hust": self.allow_insecure_ssl_fallback_hust,
         }
 
     @classmethod
@@ -192,4 +261,13 @@ class CrawlerSettings:
             seed_urls=tuple(data.get("seed_urls") or ()),
             crawl_interval_minutes=int(data["crawl_interval_minutes"]),
             enable_scheduler=bool(data["enable_scheduler"]),
+            global_concurrent_requests=_dict_int(data, "global_concurrent_requests", 32),
+            per_domain_concurrent_requests=_dict_int(data, "per_domain_concurrent_requests", 3),
+            max_pages_per_subdomain=_dict_int(data, "max_pages_per_subdomain", 500),
+            crawl_workers=_dict_int(data, "crawl_workers", 4),
+            tika_concurrency=_dict_int(data, "tika_concurrency", 6),
+            wave_size=_dict_int(data, "wave_size", 400),
+            allow_insecure_ssl_fallback_hust=_dict_bool(
+                data, "allow_insecure_ssl_fallback_hust", True
+            ),
         )

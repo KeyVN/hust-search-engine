@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import re
 import unicodedata
@@ -342,3 +343,254 @@ def clean_filename_to_title(url_or_filename: str) -> str:
     cleaned = re.sub(r"[_-]+", " ", decoded)
     cleaned = " ".join(cleaned.split())
     return cleaned
+
+
+_TRAP_MAX_URL_LENGTH = 512
+_TRAP_MAX_QUERY_PARAMS = 6
+_TRAP_MAX_PATH_DEPTH = 10
+_TRAP_MAX_SEGMENT_REPEAT = 3
+_TRAP_MAX_PAGE_NUMBER = 100
+_TRAP_MAX_OFFSET = 2000
+_TRAP_YEAR_MIN = 1990
+_TRAP_YEAR_MAX = 2035
+
+_TRAP_EVENTS_VIEW_SEGMENTS: frozenset[str] = frozenset({"month", "week", "day"})
+_TRAP_CALENDAR_QUERY_KEYS: frozenset[str] = frozenset(
+    {"tribe-bar-date", "ical", "outlook-ical", "cal"}
+)
+_TRAP_LICH_TUAN_JUMP_KEYS: frozenset[str] = frozenset({"week", "date", "prev", "next"})
+_TRAP_CALENDAR_YMD_KEYS: frozenset[str] = frozenset({"month", "day", "week"})
+_TRAP_CALENDAR_CONTEXT_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "calendar",
+        "events",
+        "event",
+        "lich",
+        "lich-tuan",
+        "lich-cong-tac",
+        "schedule",
+        "timetable",
+        "agenda",
+    }
+)
+_TRAP_AUTH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "login",
+        "signin",
+        "sign-in",
+        "logout",
+        "signout",
+        "sign-out",
+        "register",
+        "signup",
+        "sign-up",
+        "forgot-password",
+        "reset-password",
+        "wp-login.php",
+        "wp-admin",
+        "oauth",
+        "oauth2",
+        "sso",
+    }
+)
+_TRAP_AUTH_SCRIPT_STEMS: frozenset[str] = frozenset(
+    {
+        "login",
+        "signin",
+        "sign-in",
+        "logout",
+        "signout",
+        "sign-out",
+        "register",
+        "signup",
+        "sign-up",
+        "forgot-password",
+        "reset-password",
+        "wp-login",
+    }
+)
+_TRAP_AUTH_QUERY_KEYS: frozenset[str] = frozenset(
+    {"redirect", "returnurl", "sessionid", "jsessionid", "phpsessid"}
+)
+_TRAP_PRINT_SHARE_SEGMENTS: frozenset[str] = frozenset({"print", "share", "sharer.php"})
+_TRAP_PRINT_SHARE_SCRIPT_STEMS: frozenset[str] = frozenset({"print", "share", "sharer"})
+_TRAP_PRINT_SHARE_QUERY_KEYS: frozenset[str] = frozenset({"print", "share", "replytocom"})
+_TRAP_SEARCH_QUERY_KEYS: frozenset[str] = frozenset({"q", "s", "search", "keyword", "tukhoa"})
+_TRAP_SORT_FILTER_STRICT_KEYS: frozenset[str] = frozenset({"sort", "orderby", "filter", "facet"})
+_TRAP_SORT_FILTER_GROUP_KEYS: frozenset[str] = frozenset(
+    {"sort", "order", "orderby", "dir", "filter", "facet", "limit", "per_page"}
+)
+_TRAP_ACTION_VALUES: frozenset[str] = frozenset({"print", "edit", "history", "share", "login"})
+_TRAP_AUTH_SCRIPT_EXTS: frozenset[str] = frozenset(
+    {"php", "asp", "aspx", "jsp", "shtml", "html", "htm"}
+)
+_TRAP_PRINT_SCRIPT_EXTS: frozenset[str] = frozenset({"php", "asp", "aspx", "jsp"})
+_TRAP_MATRIX_SESSION_MARKERS: tuple[str, ...] = (";jsessionid=", ";phpsessid=", ";sessionid=")
+_TRAP_INT_RE = re.compile(r"^[+-]?\d+$")
+_TRAP_DIGITS_RE = re.compile(r"^\d+$")
+_TRAP_YEAR_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
+
+
+def _parse_trap_int(raw_value: str) -> int | None:
+    stripped = raw_value.strip()
+    if not _TRAP_INT_RE.fullmatch(stripped):
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def _has_abnormal_year_in_query(query_values: dict[str, list[str]]) -> bool:
+    for key in ("year", "yr", "nam"):
+        for val in query_values.get(key, ()):
+            parsed = _parse_trap_int(val)
+            if parsed is not None and (parsed < _TRAP_YEAR_MIN or parsed > _TRAP_YEAR_MAX):
+                return True
+
+    if any(k in query_values for k in _TRAP_CALENDAR_YMD_KEYS) or "date" in query_values:
+        for key in ("month", "day", "week", "date"):
+            for val in query_values.get(key, ()):
+                for match in _TRAP_YEAR_RE.finditer(val):
+                    year = int(match.group(1))
+                    if year < _TRAP_YEAR_MIN or year > _TRAP_YEAR_MAX:
+                        return True
+    return False
+
+
+def _has_repeating_segments(segments: list[str]) -> bool:
+    if not segments:
+        return False
+    if max(Counter(segments).values()) >= _TRAP_MAX_SEGMENT_REPEAT:
+        return True
+    n = len(segments)
+    for block_len in range(2, n // 2 + 1):
+        for idx in range(0, n - 2 * block_len + 1):
+            if segments[idx : idx + block_len] == segments[idx + block_len : idx + 2 * block_len]:
+                return True
+    return False
+
+
+def _is_trap_path_and_query(path: str, query: str) -> bool:
+    path_lower = path.lower()
+    if any(marker in path_lower for marker in _TRAP_MATRIX_SESSION_MARKERS):
+        return True
+    if "tribe-bar-date" in path_lower or "outlook-ical" in path_lower:
+        return True
+
+    segments = [unquote(seg).strip().lower() for seg in path.split("/") if seg.strip()]
+    if len(segments) > _TRAP_MAX_PATH_DEPTH:
+        return True
+    if _has_repeating_segments(segments):
+        return True
+
+    for idx, seg in enumerate(segments):
+        if seg == "calendar":
+            return True
+        if seg in _TRAP_AUTH_SEGMENTS or seg in _TRAP_PRINT_SHARE_SEGMENTS:
+            return True
+        if "." in seg:
+            stem, ext = seg.rsplit(".", 1)
+            if ext in _TRAP_AUTH_SCRIPT_EXTS and stem in _TRAP_AUTH_SCRIPT_STEMS:
+                return True
+            if ext in _TRAP_PRINT_SCRIPT_EXTS and stem in _TRAP_PRINT_SHARE_SCRIPT_STEMS:
+                return True
+
+        if idx + 1 < len(segments):
+            nxt = segments[idx + 1]
+            if seg == "events" and nxt in _TRAP_EVENTS_VIEW_SEGMENTS:
+                return True
+            if seg in {"page", "paged"} and _TRAP_DIGITS_RE.fullmatch(nxt):
+                if int(nxt) > _TRAP_MAX_PAGE_NUMBER:
+                    return True
+
+    query_pairs = parse_qsl(query, keep_blank_values=True)
+    if len(query_pairs) >= _TRAP_MAX_QUERY_PARAMS:
+        return True
+
+    query_values: dict[str, list[str]] = {}
+    for raw_k, raw_v in query_pairs:
+        key = raw_k.strip().lower()
+        query_values.setdefault(key, []).append(raw_v)
+
+    query_keys = set(query_values.keys())
+
+    if query_keys & _TRAP_CALENDAR_QUERY_KEYS:
+        return True
+    if "lich-tuan" in segments and (query_keys & _TRAP_LICH_TUAN_JUMP_KEYS):
+        return True
+    if _has_abnormal_year_in_query(query_values):
+        return True
+    if query_keys & _TRAP_CALENDAR_YMD_KEYS:
+        has_calendar_ctx = (
+            any(seg in _TRAP_CALENDAR_CONTEXT_SEGMENTS or seg.startswith("lich-") for seg in segments)
+            or bool(query_keys & {"date", "prev", "next"})
+            or ("day" in query_keys and bool(query_keys & {"month", "year", "yr"}))
+        )
+        if has_calendar_ctx:
+            return True
+
+    if query_keys & _TRAP_AUTH_QUERY_KEYS:
+        return True
+    if query_keys & _TRAP_PRINT_SHARE_QUERY_KEYS:
+        return True
+
+    if any(v.strip().lower() == "component" for v in query_values.get("tmpl", ())):
+        return True
+    if any(v.strip().lower() == "print" for v in query_values.get("format", ())):
+        return True
+    if any(v.strip().lower() == "print" for v in query_values.get("view", ())):
+        return True
+    if any(v.strip().lower() in _TRAP_ACTION_VALUES for v in query_values.get("action", ())):
+        return True
+
+    if query_keys & _TRAP_SEARCH_QUERY_KEYS:
+        return True
+    if query_keys & _TRAP_SORT_FILTER_STRICT_KEYS:
+        return True
+    if len(query_keys & _TRAP_SORT_FILTER_GROUP_KEYS) >= 2:
+        return True
+
+    for key in ("page", "paged"):
+        for val in query_values.get(key, ()):
+            parsed = _parse_trap_int(val)
+            if parsed is not None and parsed > _TRAP_MAX_PAGE_NUMBER:
+                return True
+
+    for key in ("offset", "start"):
+        for val in query_values.get(key, ()):
+            parsed = _parse_trap_int(val)
+            if parsed is not None and parsed > _TRAP_MAX_OFFSET:
+                return True
+
+    return False
+
+
+def is_crawler_trap(url: str) -> bool:
+    """Return True if URL matches known infinite crawler trap patterns.
+
+    Handles empty/malformed URLs safely without raising exceptions.
+    """
+    if not url or not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+        hostname = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+
+    if len(cleaned) > _TRAP_MAX_URL_LENGTH:
+        return True
+
+    if _is_trap_path_and_query(parts.path, parts.query):
+        return True
+
+    if hostname in HASH_ROUTED_SPA_HOSTS and parts.fragment.startswith("/"):
+        frag_path, _, frag_query = parts.fragment.partition("?")
+        if _is_trap_path_and_query(frag_path, frag_query):
+            return True
+
+    return False
