@@ -522,3 +522,75 @@ def test_ensure_frontier_schema_with_dsn_commits_and_closes_managed_connection(
     assert fake_conn.commit_count == 1
     assert fake_conn.closed is True
     assert {"discovered_subdomains", "crawl_frontier"} <= _table_names(fake_conn)
+
+
+def test_ensure_schema_once_serializes_concurrent_calls_and_caches_pg_dsn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    import psycopg
+
+    class _FakePsycopgInfo:
+        def __init__(self, dsn: str) -> None:
+            self.dsn = dsn
+            self.transaction_status = psycopg.pq.TransactionStatus.IDLE
+
+    class _FakePsycopgConnection(psycopg.Connection):  # type: ignore[type-arg]
+        def __init__(self, dsn: str) -> None:
+            self._fake_info = _FakePsycopgInfo(dsn)
+            self.commits = 0
+
+        @property
+        def info(self) -> Any:
+            return self._fake_info
+
+        def commit(self) -> None:
+            self.commits += 1
+
+    active_ddl = 0
+    max_concurrent_ddl = 0
+    ddl_calls: list[Any] = []
+    state_lock = threading.Lock()
+
+    def slow_ensure_schema(conn: Any = None, *, dsn: str | None = None) -> None:
+        nonlocal active_ddl, max_concurrent_ddl
+        with state_lock:
+            active_ddl += 1
+            max_concurrent_ddl = max(max_concurrent_ddl, active_ddl)
+        time.sleep(0.02)
+        with state_lock:
+            active_ddl -= 1
+            ddl_calls.append(conn)
+        raw = db_module._unwrap_connection(conn)
+        _MIGRATED_CONNECTIONS.add(raw)
+
+    test_dsn = "dbname=test_concurrent_schema host=localhost"
+    db_module._MIGRATED_PG_DSNS.discard(test_dsn)
+    monkeypatch.setattr(db_module, "ensure_schema", slow_ensure_schema)
+
+    conns = [_FakePsycopgConnection(test_dsn) for _ in range(4)]
+    try:
+        threads = [
+            threading.Thread(target=ensure_schema_once, args=(c,))
+            for c in conns
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5.0)
+        assert not any(t.is_alive() for t in threads)
+
+        assert max_concurrent_ddl == 1
+        assert len(ddl_calls) == 1
+        assert sum(c.commits for c in conns) == 1
+        assert test_dsn in db_module._MIGRATED_PG_DSNS
+
+        # A subsequent connection for the same DSN skips DDL completely
+        extra_conn = _FakePsycopgConnection(test_dsn)
+        ensure_schema_once(extra_conn)
+        assert len(ddl_calls) == 1
+        assert extra_conn.commits == 0
+    finally:
+        db_module._MIGRATED_PG_DSNS.discard(test_dsn)

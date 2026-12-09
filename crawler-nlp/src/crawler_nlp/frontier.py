@@ -29,6 +29,7 @@ is_crawler_trap = _imported_is_crawler_trap
 
 connect_db = _db_module.connect_db
 _ORIG_CONNECT_DB = _db_module.connect_db
+_ORIG_ENSURE_FRONTIER_SCHEMA = getattr(_db_module, "ensure_frontier_schema", None)
 
 VALID_FRONTIER_STATUSES: frozenset[str] = frozenset(
     {"PENDING", "LEASED", "DONE", "FAILED", "SKIPPED"}
@@ -128,6 +129,14 @@ def _ensure_frontier_schema_once(conn: Any) -> None:
 
     unwrap = getattr(_db_module, "_unwrap_connection", None)
     raw_conn = unwrap(conn) if callable(unwrap) else conn
+    if ensure_fn is _ORIG_ENSURE_FRONTIER_SCHEMA:
+        migrated_conns = getattr(_db_module, "_MIGRATED_CONNECTIONS", None)
+        try:
+            if migrated_conns is not None and raw_conn in migrated_conns:
+                return
+        except TypeError:
+            pass
+
     fn_id = id(ensure_fn)
     with _MIGRATION_LOCK:
         try:

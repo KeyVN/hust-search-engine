@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import weakref
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -136,6 +137,20 @@ SCHEMA_MIGRATION_STATEMENTS: tuple[str, ...] = (
 )
 
 _MIGRATED_CONNECTIONS: weakref.WeakSet[Any] = weakref.WeakSet()
+_MIGRATED_PG_DSNS: set[str] = set()
+_SCHEMA_LOCK = threading.RLock()
+
+
+def _pg_dsn_key(raw_conn: Any) -> str | None:
+    """Return a DSN key for real psycopg.Connection instances, or None for test fakes."""
+    if not isinstance(raw_conn, psycopg.Connection):
+        return None
+    try:
+        info = raw_conn.info
+        dsn_val = getattr(info, "dsn", None)
+        return str(dsn_val) if dsn_val else "__psycopg_default__"
+    except Exception:
+        return None
 
 
 def get_database_dsn() -> str:
@@ -199,13 +214,14 @@ def _run_schema_statements(
     dsn: str | None = None,
     mark_migrated: bool = False,
 ) -> None:
-    if conn is not None:
-        _execute_statements(conn, statements, mark_migrated=mark_migrated)
-        return
+    with _SCHEMA_LOCK:
+        if conn is not None:
+            _execute_statements(conn, statements, mark_migrated=mark_migrated)
+            return
 
-    with connect_db(dsn) as managed_conn:
-        _execute_statements(managed_conn, statements, mark_migrated=mark_migrated)
-        managed_conn.commit()
+        with connect_db(dsn) as managed_conn:
+            _execute_statements(managed_conn, statements, mark_migrated=mark_migrated)
+            managed_conn.commit()
 
 
 def ensure_schema(conn: Any | None = None, *, dsn: str | None = None) -> None:
@@ -219,12 +235,31 @@ def ensure_frontier_schema(conn: Any | None = None, *, dsn: str | None = None) -
 
 
 def ensure_schema_once(conn: Any) -> None:
-    """Run ensure_schema at most once per live connection object."""
+    """Run ensure_schema at most once per live connection object (and per real PG DSN)."""
     raw_conn = _unwrap_connection(conn)
-    try:
-        if raw_conn in _MIGRATED_CONNECTIONS:
+    pg_dsn = _pg_dsn_key(raw_conn)
+    with _SCHEMA_LOCK:
+        if pg_dsn is not None and pg_dsn in _MIGRATED_PG_DSNS:
+            try:
+                _MIGRATED_CONNECTIONS.add(raw_conn)
+            except TypeError:
+                pass
             return
-    except TypeError:
+        try:
+            if raw_conn in _MIGRATED_CONNECTIONS:
+                return
+        except TypeError:
+            ensure_schema(conn)
+            return
+
+        was_idle = (
+            pg_dsn is not None
+            and getattr(getattr(raw_conn, "info", None), "transaction_status", None)
+            == psycopg.pq.TransactionStatus.IDLE
+        )
         ensure_schema(conn)
-        return
-    ensure_schema(conn)
+        if pg_dsn is not None:
+            if was_idle:
+                # Release AccessExclusiveLock DDL locks immediately before worker queries run.
+                raw_conn.commit()
+            _MIGRATED_PG_DSNS.add(pg_dsn)
