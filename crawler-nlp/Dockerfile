@@ -12,11 +12,14 @@ RUN mkdir -p /shared/synonyms /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml ./
-COPY src ./src
 
-RUN pip install --no-cache-dir . \
+RUN python -c "import tomllib, subprocess, sys; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', 'setuptools>=68.0', *deps])" \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+
+COPY src ./src
+
+RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 
 EXPOSE 8000
 
