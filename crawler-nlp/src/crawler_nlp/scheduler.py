@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timezone
 from typing import Any
@@ -26,12 +28,30 @@ from crawler_nlp.crawl_sync import (
     sync_all_pending,
     upsert_crawled_document,
 )
+from crawler_nlp.db import connect_db, ensure_frontier_schema
+from crawler_nlp.frontier import (
+    seed_frontier_from_discovered_subdomains,
+    seed_frontier_from_document_links,
+    seed_frontier_urls,
+)
+from crawler_nlp.parallel_crawler import ParallelCrawlSummary, run_parallel_crawl
+from crawler_nlp.sitemap_harvester import (
+    HarvestedUrl,
+    SitemapHarvestSummary,
+    harvest_sitemaps,
+)
 from crawler_nlp.spider import run_spider_collect
+from crawler_nlp.subdomain_discovery import (
+    DiscoveredSubdomain,
+    discover_subdomains,
+    save_discovered_subdomains,
+)
 from crawler_nlp.tika_client import (
     TikaClient,
     TikaExtractionError,
     extract_attachment_document,
 )
+from crawler_nlp.url_utils import extract_subdomain
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +76,28 @@ class CrawlCycleSummary:
     docs_deleted: int = 0
     errors_count: int = 0
     doc_type_counts: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryAndSeedingSummary:
+    """Summary counters produced by subdomain discovery, sitemap harvest, and frontier seeding."""
+
+    subdomains_discovered: int = 0
+    subdomains_alive: int = 0
+    subdomains_saved: int = 0
+    subdomain_seeds_inserted: int = 0
+    sitemaps_scanned: int = 0
+    sitemaps_fetched: int = 0
+    sitemap_urls_found: int = 0
+    sitemap_seeds_inserted: int = 0
+    document_link_seeds_inserted: int = 0
+    settings_seeds_inserted: int = 0
+    total_frontier_seeded: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+_ORIG_ENSURE_FRONTIER_SCHEMA = ensure_frontier_schema
+_ORIG_CONNECT_DB = connect_db
 
 
 def _increment_doc_type(counts: dict[str, int], doc_type: str) -> None:
@@ -328,6 +370,290 @@ def run_crawl_cycle(
             active_tika.close()
 
 
+@contextmanager
+def _managed_discovery_connection(
+    *,
+    conn: Any | None = None,
+    conn_factory: Callable[[], Any] | None = None,
+) -> Iterator[Any | None]:
+    """Yield caller/factory connection if supplied without closing caller-owned connections."""
+    if conn is not None:
+        yield conn
+        return
+    if conn_factory is None:
+        yield None
+        return
+
+    resource = conn_factory()
+    if hasattr(resource, "__enter__") and hasattr(resource, "__exit__"):
+        with resource as managed_conn:
+            yield managed_conn
+            commit_fn = getattr(managed_conn, "commit", None)
+            if callable(commit_fn):
+                commit_fn()
+        return
+
+    try:
+        yield resource
+        commit_fn = getattr(resource, "commit", None)
+        if callable(commit_fn):
+            commit_fn()
+    except Exception:
+        rollback_fn = getattr(resource, "rollback", None)
+        if callable(rollback_fn):
+            rollback_fn()
+        raise
+    finally:
+        close_fn = getattr(resource, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+
+def _call_supported(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Call `fn` forwarding only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    )
+    if accepts_var_kw:
+        return fn(*args, **kwargs)
+    filtered = {key: value for key, value in kwargs.items() if key in sig.parameters}
+    return fn(*args, **filtered)
+
+
+def _load_alive_subdomain_urls(*, dsn: str | None = None, conn: Any | None = None) -> list[str]:
+    """Read alive base URLs from `discovered_subdomains` if available."""
+    sql = (
+        "SELECT base_url FROM discovered_subdomains "
+        "WHERE is_alive = TRUE AND base_url IS NOT NULL AND base_url <> '' "
+        "ORDER BY subdomain ASC"
+    )
+    try:
+        if conn is not None:
+            with conn.cursor() as cur:
+                cur.execute(sql)
+                return [str(row[0]).strip() for row in cur.fetchall() if row and row[0]]
+        if ensure_frontier_schema is not _ORIG_ENSURE_FRONTIER_SCHEMA and connect_db is _ORIG_CONNECT_DB:
+            return []
+        with connect_db(dsn) as db_conn:
+            with db_conn.cursor() as cur:
+                cur.execute(sql)
+                return [str(row[0]).strip() for row in cur.fetchall() if row and row[0]]
+    except Exception as exc:
+        logger.debug("Unable to read discovered_subdomains base_urls: %s", exc)
+        return []
+
+
+def _collect_sitemap_base_urls(
+    *,
+    explicit_seeds: Sequence[str] | None,
+    settings_seeds: Sequence[str],
+    discovered: Sequence[DiscoveredSubdomain],
+    dsn: str | None = None,
+    conn: Any | None = None,
+) -> list[str]:
+    """Assemble deduplicated target base URLs for sitemap harvesting."""
+    dead_hosts = {
+        item.subdomain.strip().lower()
+        for item in discovered
+        if not item.is_alive and item.subdomain
+    }
+    ordered: list[str] = []
+    seen_hosts: set[str] = set()
+
+    def _add(raw_url: str, *, allow_dead: bool = False) -> None:
+        cleaned = raw_url.strip()
+        if not cleaned:
+            return
+        host = extract_subdomain(cleaned).strip().lower()
+        if not host:
+            return
+        if not allow_dead and host in dead_hosts:
+            return
+        if host in seen_hosts:
+            return
+        seen_hosts.add(host)
+        ordered.append(cleaned)
+
+    if explicit_seeds is not None:
+        for url in explicit_seeds:
+            _add(url, allow_dead=True)
+
+    for item in discovered:
+        if item.is_alive and item.base_url:
+            _add(item.base_url)
+
+    for db_url in _load_alive_subdomain_urls(dsn=dsn, conn=conn):
+        _add(db_url)
+
+    if explicit_seeds is None:
+        for url in settings_seeds:
+            _add(url)
+
+    return ordered
+
+
+def run_discovery_and_seeding(
+    settings: CrawlerSettings | None = None,
+    *,
+    seeds: Sequence[str] | None = None,
+    do_discover_subdomains: bool = True,
+    do_harvest_sitemaps: bool = True,
+    do_seed_from_links: bool = True,
+    do_seed_settings_urls: bool = True,
+    extra_subdomains: Iterable[str] = (),
+    include_crtsh: bool = True,
+    include_db: bool = True,
+    include_known: bool = True,
+    discovery_concurrency: int = 24,
+    discovery_timeout_seconds: float = 10.0,
+    sitemap_concurrency: int = 16,
+    sitemap_max_per_host: int = 50,
+    sitemap_max_depth: int = 3,
+    sitemap_timeout_seconds: float = 12.0,
+    links_limit: int | None = None,
+    skip_already_crawled: bool = False,
+    dsn: str | None = None,
+    conn: Any | None = None,
+    conn_factory: Callable[[], Any] | None = None,
+    discover_fn: Callable[..., list[DiscoveredSubdomain]] | None = None,
+    save_subdomains_fn: Callable[..., int] | None = None,
+    harvest_sitemaps_fn: Callable[..., tuple[list[HarvestedUrl], SitemapHarvestSummary]] | None = None,
+) -> DiscoveryAndSeedingSummary:
+    """Run frontier schema migration, subdomain discovery, sitemap harvesting, and frontier seeding."""
+    effective_settings = settings or CrawlerSettings.from_env()
+    active_discover = discover_fn or discover_subdomains
+    active_save = save_subdomains_fn or save_discovered_subdomains
+    active_harvest = harvest_sitemaps_fn or harvest_sitemaps
+
+    subdomains_discovered = 0
+    subdomains_alive = 0
+    subdomains_saved = 0
+    subdomain_seeds_inserted = 0
+    sitemaps_scanned = 0
+    sitemaps_fetched = 0
+    sitemap_urls_found = 0
+    sitemap_seeds_inserted = 0
+    document_link_seeds_inserted = 0
+    settings_seeds_inserted = 0
+    errors: list[str] = []
+    discovered_items: list[DiscoveredSubdomain] = []
+
+    with _managed_discovery_connection(conn=conn, conn_factory=conn_factory) as active_conn:
+        db_kwargs: dict[str, Any] = (
+            {"conn": active_conn} if active_conn is not None else {"dsn": dsn}
+        )
+        if active_conn is not None:
+            ensure_frontier_schema(active_conn)
+        else:
+            ensure_frontier_schema(dsn=dsn)
+
+        if do_seed_settings_urls:
+            target_seeds = tuple(seeds) if seeds is not None else effective_settings.seed_urls
+            if target_seeds:
+                settings_seeds_inserted = int(
+                    seed_frontier_urls(
+                        target_seeds,
+                        discovery_source="seed",
+                        default_depth=0,
+                        default_priority=5,
+                        skip_already_crawled=skip_already_crawled,
+                        **db_kwargs,
+                    )
+                )
+
+        if do_discover_subdomains:
+            discovered_items = list(
+                _call_supported(
+                    active_discover,
+                    include_crtsh=include_crtsh,
+                    include_db=include_db,
+                    include_known=include_known,
+                    extra_subdomains=extra_subdomains,
+                    concurrency=discovery_concurrency,
+                    timeout_seconds=discovery_timeout_seconds,
+                    persist=False,
+                    **db_kwargs,
+                )
+            )
+            subdomains_discovered = len(discovered_items)
+            subdomains_alive = sum(1 for item in discovered_items if item.is_alive)
+            if discovered_items:
+                subdomains_saved = int(
+                    _call_supported(active_save, discovered_items, **db_kwargs)
+                )
+            subdomain_seeds_inserted = int(
+                seed_frontier_from_discovered_subdomains(
+                    skip_already_crawled=skip_already_crawled,
+                    **db_kwargs,
+                )
+            )
+
+        if do_harvest_sitemaps:
+            base_urls = _collect_sitemap_base_urls(
+                explicit_seeds=seeds,
+                settings_seeds=effective_settings.seed_urls,
+                discovered=discovered_items,
+                **db_kwargs,
+            )
+            if base_urls:
+                harvested_urls, harvest_summary = _call_supported(
+                    active_harvest,
+                    base_urls,
+                    concurrency=sitemap_concurrency,
+                    max_sitemaps_per_host=sitemap_max_per_host,
+                    max_depth=sitemap_max_depth,
+                    timeout_seconds=sitemap_timeout_seconds,
+                    allow_insecure_ssl=effective_settings.allow_insecure_ssl_fallback_hust,
+                )
+                sitemaps_scanned = harvest_summary.subdomains_scanned
+                sitemaps_fetched = harvest_summary.sitemaps_fetched
+                sitemap_urls_found = harvest_summary.urls_found
+                errors.extend(harvest_summary.errors)
+                if harvested_urls:
+                    sitemap_seeds_inserted = int(
+                        seed_frontier_urls(
+                            harvested_urls,
+                            discovery_source="sitemap",
+                            skip_already_crawled=skip_already_crawled,
+                            **db_kwargs,
+                        )
+                    )
+
+        if do_seed_from_links:
+            document_link_seeds_inserted = int(
+                seed_frontier_from_document_links(
+                    limit=links_limit,
+                    skip_crawled=True,
+                    **db_kwargs,
+                )
+            )
+
+    total_frontier_seeded = (
+        settings_seeds_inserted
+        + subdomain_seeds_inserted
+        + sitemap_seeds_inserted
+        + document_link_seeds_inserted
+    )
+    return DiscoveryAndSeedingSummary(
+        subdomains_discovered=subdomains_discovered,
+        subdomains_alive=subdomains_alive,
+        subdomains_saved=subdomains_saved,
+        subdomain_seeds_inserted=subdomain_seeds_inserted,
+        sitemaps_scanned=sitemaps_scanned,
+        sitemaps_fetched=sitemaps_fetched,
+        sitemap_urls_found=sitemap_urls_found,
+        sitemap_seeds_inserted=sitemap_seeds_inserted,
+        document_link_seeds_inserted=document_link_seeds_inserted,
+        settings_seeds_inserted=settings_seeds_inserted,
+        total_frontier_seeded=total_frontier_seeded,
+        errors=errors,
+    )
+
+
 def create_crawl_scheduler(
     settings: CrawlerSettings | None = None,
     *,
@@ -337,8 +663,16 @@ def create_crawl_scheduler(
     dsn: str | None = None,
     conn_factory: Callable[[], Any] | None = None,
     spider_runner: Callable[..., tuple[list[Any], int]] | None = None,
+    use_parallel: bool = False,
+    workers: int | None = None,
+    waves: int = 1,
+    wave_size: int | None = None,
+    continuous: bool = False,
+    discover_before_crawl: bool = False,
+    harvest_sitemaps_before_crawl: bool = False,
+    seed_from_links_before_crawl: bool = False,
 ) -> BackgroundScheduler:
-    """Build an APScheduler 3.x BackgroundScheduler configured for incremental crawl cycles."""
+    """Build an APScheduler 3.x BackgroundScheduler configured for crawl cycles."""
     effective_settings = settings or CrawlerSettings.from_env()
     if effective_settings.crawl_interval_minutes < 1:
         raise ValueError(
@@ -347,9 +681,57 @@ def create_crawl_scheduler(
 
     def _run_scheduled_cycle() -> None:
         try:
-            summary = run_crawl_cycle(
+            if not use_parallel:
+                summary = run_crawl_cycle(
+                    effective_settings,
+                    seeds=seeds,
+                    sync=sync,
+                    enable_playwright=enable_playwright,
+                    dsn=dsn,
+                    conn_factory=conn_factory,
+                    spider_runner=spider_runner,
+                )
+                logger.info(
+                    "Scheduled crawl cycle %s finished: status=%s pages=%d upserted=%d deleted=%d errors=%d",
+                    summary.run_id,
+                    summary.status,
+                    summary.pages_crawled,
+                    summary.docs_upserted,
+                    summary.docs_deleted,
+                    summary.errors_count,
+                )
+                return
+
+            if (
+                discover_before_crawl
+                or harvest_sitemaps_before_crawl
+                or seed_from_links_before_crawl
+                or seeds is not None
+            ):
+                seed_summary = run_discovery_and_seeding(
+                    effective_settings,
+                    seeds=seeds,
+                    do_discover_subdomains=discover_before_crawl,
+                    do_harvest_sitemaps=harvest_sitemaps_before_crawl,
+                    do_seed_from_links=seed_from_links_before_crawl,
+                    do_seed_settings_urls=True,
+                    dsn=dsn,
+                    conn_factory=conn_factory,
+                )
+                logger.info(
+                    "Scheduled discovery/seeding finished: alive=%d/%d sitemap_urls=%d total_seeded=%d",
+                    seed_summary.subdomains_alive,
+                    seed_summary.subdomains_discovered,
+                    seed_summary.sitemap_urls_found,
+                    seed_summary.total_frontier_seeded,
+                )
+
+            parallel_summary: ParallelCrawlSummary = run_parallel_crawl(
                 effective_settings,
-                seeds=seeds,
+                workers=workers,
+                waves=waves,
+                wave_size=wave_size,
+                continuous=continuous,
                 sync=sync,
                 enable_playwright=enable_playwright,
                 dsn=dsn,
@@ -357,13 +739,14 @@ def create_crawl_scheduler(
                 spider_runner=spider_runner,
             )
             logger.info(
-                "Scheduled crawl cycle %s finished: status=%s pages=%d upserted=%d deleted=%d errors=%d",
-                summary.run_id,
-                summary.status,
-                summary.pages_crawled,
-                summary.docs_upserted,
-                summary.docs_deleted,
-                summary.errors_count,
+                "Scheduled parallel crawl %s finished: status=%s waves=%d pages=%d upserted=%d deleted=%d errors=%d",
+                parallel_summary.run_id,
+                parallel_summary.status,
+                parallel_summary.waves_completed,
+                parallel_summary.pages_crawled,
+                parallel_summary.docs_upserted,
+                parallel_summary.docs_deleted,
+                parallel_summary.errors_count,
             )
         except Exception:
             logger.exception("Scheduled crawl cycle failed")
@@ -377,7 +760,7 @@ def create_crawl_scheduler(
         _run_scheduled_cycle,
         trigger=trigger,
         id=CRAWL_JOB_ID,
-        name="HUST incremental crawl cycle",
+        name="HUST parallel crawl cycle" if use_parallel else "HUST incremental crawl cycle",
         max_instances=1,
         coalesce=True,
         replace_existing=True,

@@ -24,7 +24,19 @@ from crawler_nlp.crawl_models import (
     CrawlStatusEvent,
 )
 from crawler_nlp.crawl_sync import upsert_crawled_document
-from crawler_nlp.scheduler import CRAWL_JOB_ID, CrawlCycleSummary, create_crawl_scheduler, run_crawl_cycle
+from crawler_nlp.db import ensure_schema
+from crawler_nlp.frontier import SubdomainCoverageStats
+from crawler_nlp.parallel_crawler import ParallelCrawlSummary
+from crawler_nlp.scheduler import (
+    CRAWL_JOB_ID,
+    CrawlCycleSummary,
+    DiscoveryAndSeedingSummary,
+    create_crawl_scheduler,
+    run_crawl_cycle,
+    run_discovery_and_seeding,
+)
+from crawler_nlp.sitemap_harvester import HarvestedUrl, SitemapHarvestSummary
+from crawler_nlp.subdomain_discovery import DiscoveredSubdomain
 from crawler_nlp.tika_client import TikaClient
 from crawler_nlp.url_utils import canonicalize_url, compute_doc_id, extract_subdomain
 
@@ -123,6 +135,11 @@ class FakePostgresCursor:
         self._cursor.execute(translated_sql, converted_params)
         return self
 
+    def executemany(self, sql: str, seq_of_params: list[Any]) -> FakePostgresCursor:
+        for params in seq_of_params:
+            self.execute(sql, params)
+        return self
+
     def fetchone(self) -> tuple[Any, ...] | None:
         return self._decode_row(self._cursor.fetchone())
 
@@ -183,6 +200,9 @@ class FakePostgresConnection:
     def commit(self) -> None:
         self.commit_count += 1
         self._sqlite.commit()
+
+    def rollback(self) -> None:
+        self._sqlite.rollback()
 
     def close(self) -> None:
         return None
@@ -1106,3 +1126,367 @@ def test_fastapi_lifespan_scheduler_disabled_and_enabled(
         assert real_sched.get_job(CRAWL_JOB_ID) is not None
         assert client.get("/health").status_code == 200
     assert real_sched.running is False
+
+
+def test_run_discovery_and_seeding_wires_discovery_sitemaps_links_and_settings() -> None:
+    fake_db = FakePostgresConnection()
+    ensure_schema(fake_db)
+    fake_db.commit()
+
+    with fake_db.cursor() as cur:
+        cur.execute(
+            "INSERT INTO document_links (source_doc_id, target_url) VALUES (%s, %s)",
+            ("a" * 64, "https://soict.hust.edu.vn/vi/news/from-link.html"),
+        )
+    fake_db.commit()
+
+    discovered_payload = [
+        DiscoveredSubdomain(
+            subdomain="seee.hust.edu.vn",
+            base_url="https://seee.hust.edu.vn/",
+            discovery_source="seed",
+            is_alive=True,
+            http_status=200,
+        ),
+        DiscoveredSubdomain(
+            subdomain="dead.hust.edu.vn",
+            base_url="https://dead.hust.edu.vn/",
+            discovery_source="crtsh",
+            is_alive=False,
+            error="NXDOMAIN",
+        ),
+    ]
+    captured_sitemap_bases: list[list[str]] = []
+
+    def fake_discover(**_kwargs: Any) -> list[DiscoveredSubdomain]:
+        return discovered_payload
+
+    def fake_harvest(base_urls: list[str], **kwargs: Any) -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
+        captured_sitemap_bases.append(list(base_urls))
+        assert kwargs["allow_insecure_ssl"] is True
+        urls = [
+            HarvestedUrl(
+                canonical_url="https://seee.hust.edu.vn/tuyen-sinh-2026.html",
+                subdomain="seee.hust.edu.vn",
+                doc_type="html",
+                priority=5,
+            ),
+            HarvestedUrl(
+                canonical_url="https://seee.hust.edu.vn/files/thong-bao.pdf",
+                subdomain="seee.hust.edu.vn",
+                doc_type="pdf",
+                priority=10,
+            ),
+        ]
+        return (
+            urls,
+            SitemapHarvestSummary(
+                subdomains_scanned=len(base_urls),
+                sitemaps_fetched=1,
+                urls_found=len(urls),
+                urls_by_subdomain={"seee.hust.edu.vn": 2},
+                errors=[],
+            ),
+        )
+
+    settings = CrawlerSettings(
+        seed_urls=("https://hust.edu.vn/", "https://dead.hust.edu.vn/"),
+        allow_insecure_ssl_fallback_hust=True,
+    )
+    summary = run_discovery_and_seeding(
+        settings,
+        conn=fake_db,
+        discover_fn=fake_discover,
+        harvest_sitemaps_fn=fake_harvest,
+    )
+
+    assert isinstance(summary, DiscoveryAndSeedingSummary)
+    assert summary.subdomains_discovered == 2
+    assert summary.subdomains_alive == 1
+    assert summary.subdomains_saved == 2
+    assert summary.settings_seeds_inserted == 2
+    assert summary.subdomain_seeds_inserted == 1
+    assert summary.sitemaps_scanned == 2  # seee.hust.edu.vn + hust.edu.vn (dead.hust.edu.vn excluded)
+    assert summary.sitemaps_fetched == 1
+    assert summary.sitemap_urls_found == 2
+    assert summary.sitemap_seeds_inserted == 2
+    assert summary.document_link_seeds_inserted == 1
+    assert summary.total_frontier_seeded == 6
+    assert summary.errors == []
+
+    assert captured_sitemap_bases == [["https://seee.hust.edu.vn/", "https://hust.edu.vn/"]]
+
+    with fake_db.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM discovered_subdomains")
+        assert cur.fetchone()[0] == 2  # type: ignore[index]
+        cur.execute(
+            "SELECT canonical_url, discovery_source, priority FROM crawl_frontier ORDER BY canonical_url"
+        )
+        frontier_rows = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+
+    assert frontier_rows["https://seee.hust.edu.vn/files/thong-bao.pdf"] == ("sitemap", 10)
+    assert frontier_rows["https://seee.hust.edu.vn/tuyen-sinh-2026.html"] == ("sitemap", 5)
+    assert frontier_rows["https://soict.hust.edu.vn/vi/news/from-link.html"] == ("document_links", 2)
+    assert frontier_rows["https://seee.hust.edu.vn/"] == ("subdomain_discovery", 5)
+
+
+def test_create_crawl_scheduler_parallel_mode_and_error_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_db = FakePostgresConnection()
+
+    @contextmanager
+    def db_factory() -> Iterator[FakePostgresConnection]:
+        yield fake_db
+
+    discovery_calls: list[dict[str, Any]] = []
+    parallel_calls: list[dict[str, Any]] = []
+
+    def fake_discovery(settings: CrawlerSettings, **kwargs: Any) -> DiscoveryAndSeedingSummary:
+        discovery_calls.append({"settings": settings, **kwargs})
+        return DiscoveryAndSeedingSummary(total_frontier_seeded=4)
+
+    def fake_parallel(settings: CrawlerSettings, **kwargs: Any) -> ParallelCrawlSummary:
+        parallel_calls.append({"settings": settings, **kwargs})
+        return ParallelCrawlSummary(
+            run_id="parallel-run-1",
+            status="COMPLETED",
+            waves_completed=2,
+            workers=3,
+            pages_crawled=15,
+            docs_upserted=12,
+            docs_deleted=1,
+            errors_count=0,
+        )
+
+    monkeypatch.setattr(scheduler_module, "run_discovery_and_seeding", fake_discovery)
+    monkeypatch.setattr(scheduler_module, "run_parallel_crawl", fake_parallel)
+
+    settings = CrawlerSettings(crawl_interval_minutes=20)
+    scheduler = create_crawl_scheduler(
+        settings,
+        seeds=["https://soict.hust.edu.vn/"],
+        sync=False,
+        enable_playwright=False,
+        conn_factory=db_factory,
+        use_parallel=True,
+        workers=3,
+        waves=2,
+        wave_size=50,
+        discover_before_crawl=True,
+        harvest_sitemaps_before_crawl=True,
+        seed_from_links_before_crawl=True,
+    )
+    job = scheduler.get_job(CRAWL_JOB_ID)
+    assert job is not None
+    job.func()
+
+    assert len(discovery_calls) == 1
+    assert discovery_calls[0]["do_discover_subdomains"] is True
+    assert discovery_calls[0]["do_harvest_sitemaps"] is True
+    assert discovery_calls[0]["do_seed_from_links"] is True
+    assert discovery_calls[0]["seeds"] == ["https://soict.hust.edu.vn/"]
+
+    assert len(parallel_calls) == 1
+    assert parallel_calls[0]["workers"] == 3
+    assert parallel_calls[0]["waves"] == 2
+    assert parallel_calls[0]["wave_size"] == 50
+    assert parallel_calls[0]["sync"] is False
+    assert parallel_calls[0]["enable_playwright"] is False
+
+    # Parallel scheduled failure is logged and swallowed cleanly
+    monkeypatch.setattr(
+        scheduler_module,
+        "run_parallel_crawl",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("parallel crash")),
+    )
+    job.func()
+
+
+def test_run_crawl_cli_discovery_parallel_continuous_and_stats_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail_if_legacy_called(*_args: Any, **_kwargs: Any) -> CrawlCycleSummary:
+        raise AssertionError("run_crawl_cycle must not run when Wave 2 flags are active")
+
+    monkeypatch.setattr(run_crawl, "run_crawl_cycle", fail_if_legacy_called)
+
+    discovery_calls: list[dict[str, Any]] = []
+    parallel_calls: list[dict[str, Any]] = []
+    seeded_calls: list[dict[str, Any]] = []
+    stats_calls = 0
+
+    def fake_discovery(settings: CrawlerSettings, **kwargs: Any) -> DiscoveryAndSeedingSummary:
+        discovery_calls.append({"settings": settings, **kwargs})
+        return DiscoveryAndSeedingSummary(
+            subdomains_discovered=10,
+            subdomains_alive=8,
+            subdomains_saved=10,
+            subdomain_seeds_inserted=8,
+            sitemaps_scanned=8,
+            sitemaps_fetched=5,
+            sitemap_urls_found=120,
+            sitemap_seeds_inserted=115,
+            document_link_seeds_inserted=25,
+            settings_seeds_inserted=4,
+            total_frontier_seeded=152,
+            errors=[],
+        )
+
+    def fake_parallel(settings: CrawlerSettings, **kwargs: Any) -> ParallelCrawlSummary:
+        parallel_calls.append({"settings": settings, **kwargs})
+        return ParallelCrawlSummary(
+            run_id="par-123",
+            status="COMPLETED",
+            waves_completed=3,
+            workers=kwargs["workers"] or settings.crawl_workers,
+            pages_crawled=42,
+            items_seen=45,
+            html_upserted=30,
+            attachment_upserted=10,
+            unchanged_skipped=2,
+            gone_marked=1,
+            transient_failures=2,
+            docs_upserted=40,
+            docs_deleted=1,
+            new_urls_seeded=18,
+            errors_count=2,
+            doc_type_counts={"html": 30, "pdf": 10},
+        )
+
+    def fake_seed_urls(urls: Any, **kwargs: Any) -> int:
+        seeded_calls.append({"urls": tuple(urls), **kwargs})
+        return len(urls)
+
+    def fake_get_stats() -> dict[str, Any]:
+        nonlocal stats_calls
+        stats_calls += 1
+        return {
+            "total": 200,
+            "pending": 100,
+            "leased": 4,
+            "done": 90,
+            "failed": 2,
+            "skipped": 4,
+            "crawled_docs": 88,
+            "subdomains": {
+                "hust.edu.vn": SubdomainCoverageStats(
+                    subdomain="hust.edu.vn",
+                    pending=60,
+                    leased=2,
+                    done=50,
+                    failed=1,
+                    skipped=2,
+                    crawled_docs=49,
+                    total_frontier=115,
+                ),
+                "soict.hust.edu.vn": SubdomainCoverageStats(
+                    subdomain="soict.hust.edu.vn",
+                    pending=40,
+                    leased=2,
+                    done=40,
+                    failed=1,
+                    skipped=2,
+                    crawled_docs=39,
+                    total_frontier=85,
+                ),
+            },
+        }
+
+    monkeypatch.setattr(run_crawl, "run_discovery_and_seeding", fake_discovery)
+    monkeypatch.setattr(run_crawl, "run_parallel_crawl", fake_parallel)
+    monkeypatch.setattr(run_crawl, "seed_frontier_urls", fake_seed_urls)
+    monkeypatch.setattr(run_crawl, "get_frontier_stats", fake_get_stats)
+
+    # 1. Discovery/seeding only
+    rc_disc = run_crawl.main(["--discover-subdomains", "--harvest-sitemaps", "--seed-from-links"])
+    assert rc_disc == 0
+    assert len(discovery_calls) == 1
+    assert len(parallel_calls) == 0
+    assert stats_calls == 0
+    disc_out = capsys.readouterr().out
+    assert "subdomains_alive: 8" in disc_out
+    assert "total_frontier_seeded: 152" in disc_out
+
+    # 2. Combined discovery + parallel + stats
+    rc_all = run_crawl.main(
+        [
+            "--discover-subdomains",
+            "--harvest-sitemaps",
+            "--seed-from-links",
+            "--workers",
+            "6",
+            "--waves",
+            "3",
+            "--wave-size",
+            "250",
+            "--max-pages-per-subdomain",
+            "300",
+            "--tika-concurrency",
+            "8",
+            "--db-only",
+            "--no-playwright",
+            "--stats",
+        ]
+    )
+    assert rc_all == 0
+    assert len(discovery_calls) == 2
+    assert len(parallel_calls) == 1
+    assert stats_calls == 1
+    p1 = parallel_calls[0]
+    assert p1["workers"] == 6
+    assert p1["waves"] == 3
+    assert p1["wave_size"] == 250
+    assert p1["continuous"] is False
+    assert p1["max_pages_per_subdomain"] == 300
+    assert p1["tika_concurrency"] == 8
+    assert p1["sync"] is False
+    assert p1["enable_playwright"] is False
+    assert p1["settings"].crawl_workers == 6
+    assert p1["settings"].wave_size == 250
+    assert p1["settings"].max_pages_per_subdomain == 300
+    assert p1["settings"].tika_concurrency == 8
+    combined_out = capsys.readouterr().out
+    assert "Discovery & seeding summary:" in combined_out
+    assert "Parallel crawl summary:" in combined_out
+    assert "run_id: par-123" in combined_out
+    assert "waves_completed: 3" in combined_out
+    assert "Frontier coverage stats:" in combined_out
+    assert "soict.hust.edu.vn: pending=40" in combined_out
+
+    # 3. Continuous mode with explicit --seeds (seeds frontier without discovery)
+    rc_cont = run_crawl.main(["--continuous", "--workers", "2", "--seeds", "https://soict.hust.edu.vn/"])
+    assert rc_cont == 0
+    assert len(seeded_calls) == 1
+    assert seeded_calls[0]["urls"] == ("https://soict.hust.edu.vn/",)
+    assert parallel_calls[1]["continuous"] is True
+    assert parallel_calls[1]["workers"] == 2
+
+    # 4. --stats standalone
+    capsys.readouterr()
+    rc_stats = run_crawl.main(["--stats"])
+    assert rc_stats == 0
+    stats_out = capsys.readouterr().out
+    assert "total: 200" in stats_out
+    assert "crawled_docs: 88" in stats_out
+    assert "hust.edu.vn: pending=60" in stats_out
+
+    # 5. Non-COMPLETED ParallelCrawlSummary -> exit code 1
+    monkeypatch.setattr(
+        run_crawl,
+        "run_parallel_crawl",
+        lambda *_a, **_kw: ParallelCrawlSummary(run_id="par-fail", status="FAILED", errors_count=1),
+    )
+    assert run_crawl.main(["--workers", "2"]) == 1
+
+    # 6. Invalid numeric Wave 2 flags
+    for bad_args in (
+        ["--workers", "0"],
+        ["--waves", "0"],
+        ["--wave-size", "0"],
+        ["--tika-concurrency", "0"],
+        ["--max-pages-per-subdomain", "-1"],
+    ):
+        with pytest.raises(SystemExit):
+            run_crawl.main(bad_args)
