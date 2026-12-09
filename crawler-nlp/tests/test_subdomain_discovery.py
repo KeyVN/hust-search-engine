@@ -29,6 +29,10 @@ from crawler_nlp.subdomain_discovery import (
 
 _TIMESTAMP_COLUMNS = frozenset({"last_probed_at", "created_at", "updated_at"})
 _SQL_PARAM_RE = re.compile(r"%s")
+_ALTER_ADD_COL_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+([A-Za-z_][A-Za-z0-9_]*)\s+ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+?)\s*;?\s*$",
+    re.IGNORECASE,
+)
 
 
 class UndefinedTable(Exception):
@@ -54,6 +58,17 @@ class FakePostgresCursor:
         return value
 
     def _translate_sql(self, sql: str, params: Any = None) -> tuple[str, tuple[Any, ...]]:
+        alter_match = _ALTER_ADD_COL_RE.match(sql)
+        if alter_match:
+            table_name, col_name, col_def = alter_match.groups()
+            existing_cols = {
+                row[1]
+                for row in self._conn._sqlite.execute(f"PRAGMA table_info({table_name})").fetchall()
+            }
+            if col_name in existing_cols:
+                return "SELECT 1", ()
+            return f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}", ()
+
         translated = sql.replace("DEFAULT NOW()", "DEFAULT CURRENT_TIMESTAMP")
         translated = translated.replace("NOW()", f"'{self._conn._next_now_iso()}'")
         if params is None:
