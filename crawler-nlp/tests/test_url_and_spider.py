@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
 import hashlib
 import ipaddress
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,6 +21,7 @@ from OpenSSL import SSL
 from scrapy.exceptions import DownloadCancelledError, IgnoreRequest
 from scrapy.http import HtmlResponse, Request, Response
 from twisted.python.failure import Failure
+from twisted.web._newclient import ResponseFailed
 
 from crawler_nlp.config import (
     DEFAULT_ALLOW_INSECURE_SSL_DOMAINS,
@@ -40,8 +44,13 @@ from crawler_nlp.spider import (
     HustClientContextFactory,
     HustRequestFingerprinter,
     HustSpider,
+    SpiderStreamResult,
+    SpooledAttachment,
     build_scrapy_settings,
+    iter_spooled_items,
     run_spider_collect,
+    run_spider_stream,
+    should_abort_playwright_request,
 )
 from crawler_nlp.url_utils import (
     DOCUMENT_EXTENSIONS,
@@ -903,11 +912,410 @@ def test_run_spider_collect_e2e_repeated_cycles_robots_priorities_and_events() -
         # Check Scrapy settings builder output
         scrapy_cfg = build_scrapy_settings(settings, enable_playwright=True)
         assert scrapy_cfg["ROBOTSTXT_OBEY"] is True
-        assert scrapy_cfg["SCHEDULER_PRIORITY_QUEUE"] == "scrapy.pqueues.ScrapyPriorityQueue"
+        assert (
+            scrapy_cfg["SCHEDULER_PRIORITY_QUEUE"]
+            == "scrapy.pqueues.DownloaderAwarePriorityQueue"
+        )
+        assert scrapy_cfg["AUTOTHROTTLE_ENABLED"] is True
+        assert scrapy_cfg["AUTOTHROTTLE_START_DELAY"] == 0.25
+        assert scrapy_cfg["AUTOTHROTTLE_MAX_DELAY"] == 10.0
+        assert scrapy_cfg["AUTOTHROTTLE_TARGET_CONCURRENCY"] == float(
+            getattr(settings, "per_domain_concurrent_requests", 3)
+        )
         assert scrapy_cfg["CLOSESPIDER_PAGECOUNT"] == 8
         assert scrapy_cfg["DEPTH_LIMIT"] == 2
         assert scrapy_cfg["DOWNLOAD_DELAY"] == 0.0
-        assert scrapy_cfg["CONCURRENT_REQUESTS"] == 2
+        assert scrapy_cfg["CONCURRENT_REQUESTS"] == getattr(
+            settings, "global_concurrent_requests", 2
+        )
+        assert scrapy_cfg["CONCURRENT_REQUESTS_PER_DOMAIN"] == getattr(
+            settings, "per_domain_concurrent_requests", 3
+        )
+        assert (
+            scrapy_cfg["PLAYWRIGHT_ABORT_REQUEST"]
+            == "crawler_nlp.spider.should_abort_playwright_request"
+        )
+
+        default_cfg = build_scrapy_settings(CrawlerSettings(), enable_playwright=True)
+        assert default_cfg["CONCURRENT_REQUESTS"] == 32
+        assert default_cfg["CONCURRENT_REQUESTS_PER_DOMAIN"] == 3
+        assert default_cfg["AUTOTHROTTLE_ENABLED"] is True
+        assert default_cfg["AUTOTHROTTLE_START_DELAY"] == 1.0
+        assert default_cfg["AUTOTHROTTLE_MAX_DELAY"] == 10.0
+        assert default_cfg["AUTOTHROTTLE_TARGET_CONCURRENCY"] == 3.0
+        assert (
+            default_cfg["SCHEDULER_PRIORITY_QUEUE"]
+            == "scrapy.pqueues.DownloaderAwarePriorityQueue"
+        )
+        assert (
+            default_cfg["PLAYWRIGHT_ABORT_REQUEST"]
+            == "crawler_nlp.spider.should_abort_playwright_request"
+        )
+
+        no_pw_cfg = build_scrapy_settings(CrawlerSettings(), enable_playwright=False)
+        assert "PLAYWRIGHT_ABORT_REQUEST" not in no_pw_cfg
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 6. Priority Queue, Playwright Abort, Trap Filtering, Stream Spool, SSL Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_build_scrapy_settings_custom_concurrency_and_playwright_abort() -> None:
+    custom_like = SimpleNamespace(
+        max_depth=3,
+        download_delay=0.5,
+        concurrent_requests=8,
+        global_concurrent_requests=24,
+        per_domain_concurrent_requests=4,
+        allow_insecure_ssl_domains=("ts.hust.edu.vn",),
+        allow_insecure_ssl_fallback_hust=False,
+        custom_ca_bundle=None,
+        max_pages=100,
+    )
+    cfg = build_scrapy_settings(custom_like, enable_playwright=True)  # type: ignore[arg-type]
+    assert cfg["CONCURRENT_REQUESTS"] == 24
+    assert cfg["CONCURRENT_REQUESTS_PER_DOMAIN"] == 4
+    assert cfg["AUTOTHROTTLE_ENABLED"] is True
+    assert cfg["AUTOTHROTTLE_START_DELAY"] == 0.5
+    assert cfg["AUTOTHROTTLE_MAX_DELAY"] == 10.0
+    assert cfg["AUTOTHROTTLE_TARGET_CONCURRENCY"] == 4.0
+    assert cfg["ALLOW_INSECURE_SSL_FALLBACK_HUST"] is False
+    assert (
+        cfg["SCHEDULER_PRIORITY_QUEUE"]
+        == "scrapy.pqueues.DownloaderAwarePriorityQueue"
+    )
+    assert (
+        cfg["PLAYWRIGHT_ABORT_REQUEST"]
+        == "crawler_nlp.spider.should_abort_playwright_request"
+    )
+
+    for blocked in ("image", "media", "font", "IMAGE", "Font"):
+        assert should_abort_playwright_request(SimpleNamespace(resource_type=blocked)) is True
+    for allowed in ("document", "script", "xhr", "fetch", "stylesheet", None, ""):
+        assert should_abort_playwright_request(SimpleNamespace(resource_type=allowed)) is False
+    assert should_abort_playwright_request(SimpleNamespace()) is False
+
+
+def test_spider_blocks_crawler_traps_in_start_build_and_child_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "crawler_nlp.spider.is_crawler_trap",
+        lambda url: "calendar" in url or "sort=asc" in url or "page=999" in url,
+    )
+    spider = HustSpider(
+        settings=CrawlerSettings(),
+        seeds=[
+            "https://hust.edu.vn/",
+            "https://hust.edu.vn/calendar/2099",
+        ],
+        collect_in_memory=False,
+    )
+
+    async def _collect_start() -> list[Request]:
+        return [req async for req in spider.start()]
+
+    start_reqs = asyncio.run(_collect_start())
+    assert [req.url for req in start_reqs] == ["https://hust.edu.vn/"]
+    assert spider._build_request("https://hust.edu.vn/tin-tuc?sort=asc") is None
+
+    long_body = "Đại học Bách khoa Hà Nội thông báo tuyển sinh và học bổng sinh viên. " * 6
+    html = (
+        "<html><head><title>Tin tức</title></head><body>"
+        f"<p>{long_body}</p>"
+        "<a href='/tin-tuc/bai-hop-le'>Hợp lệ</a>"
+        "<a href='/tin-tuc?page=999'>Phân trang bẫy</a>"
+        "<a href='/calendar/next'>Lịch bẫy</a>"
+        "</body></html>"
+    ).encode("utf-8")
+    resp = HtmlResponse(
+        url="https://hust.edu.vn/",
+        status=200,
+        body=html,
+        encoding="utf-8",
+        request=Request("https://hust.edu.vn/"),
+    )
+    outputs = list(spider.parse(resp))
+    # collect_in_memory=False must not keep emitted items inside spider.collected_items
+    assert spider.collected_items == []
+    child_urls = [item.url for item in outputs if isinstance(item, Request)]
+    assert child_urls == ["https://hust.edu.vn/tin-tuc/bai-hop-le"]
+
+
+def test_run_spider_stream_writes_disk_spool_without_base64_and_streams_items(
+    tmp_path: Path,
+) -> None:
+    pdf_bytes = b"%PDF-1.4\x00binary-spool-payload-" + (b"Z" * 64)
+    long_body = "Đại học Bách khoa Hà Nội công bố tài liệu hướng dẫn sinh viên. " * 6
+    index_html = (
+        "<html><head><title>Cổng tài liệu</title></head><body>"
+        f"<p>{long_body}</p>"
+        '<a href="/files/huong_dan.pdf">Hướng dẫn PDF</a>'
+        "</body></html>"
+    ).encode("utf-8")
+
+    class StreamMockHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/robots.txt":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"User-agent: *\nAllow: /\n")
+            elif self.path == "/":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(index_html)
+            elif self.path == "/files/huong_dan.pdf":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(pdf_bytes)))
+                self.end_headers()
+                self.wfile.write(pdf_bytes)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StreamMockHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        settings = CrawlerSettings(
+            max_pages=5,
+            max_depth=2,
+            download_delay=0.0,
+            concurrent_requests=2,
+            max_attachment_bytes=1024 * 1024,
+        )
+        out_dir = tmp_path / "stream_out"
+        result = run_spider_stream(
+            settings,
+            output_dir=out_dir,
+            seeds=[f"{base_url}/"],
+            allow_hosts=("127.0.0.1",),
+            enable_playwright=False,
+        )
+        assert isinstance(result, SpiderStreamResult)
+        assert result.jsonl_path.is_file()
+        assert result.spool_dir.is_dir()
+        assert result.pages_crawled >= 2
+        assert result.items_count >= 2
+
+        raw_jsonl = result.jsonl_path.read_text(encoding="utf-8")
+        assert '"attachment_spool"' in raw_jsonl
+        assert "raw_bytes_b64" not in raw_jsonl
+        encoded_pdf = base64.b64encode(pdf_bytes).decode("ascii")
+        assert encoded_pdf not in raw_jsonl
+
+        spooled_items = list(iter_spooled_items(result.jsonl_path))
+        spooled_atts = [x for x in spooled_items if isinstance(x, SpooledAttachment)]
+        assert len(spooled_atts) == 1
+        assert not any(isinstance(x, AttachmentDownloadPayload) for x in spooled_items)
+        att_meta = spooled_atts[0]
+        assert att_meta.filename == "huong_dan.pdf"
+        assert att_meta.anchor_text == "Hướng dẫn PDF"
+        assert att_meta.spool_path.is_file()
+        assert att_meta.spool_path.parent == result.spool_dir
+        assert att_meta.spool_path.name == f"{att_meta.doc_id}.pdf"
+        assert att_meta.read_bytes() == pdf_bytes
+
+        loaded_items = list(iter_spooled_items(result.jsonl_path, load_attachment_bytes=True))
+        loaded_atts = [x for x in loaded_items if isinstance(x, AttachmentDownloadPayload)]
+        assert len(loaded_atts) == 1
+        assert loaded_atts[0].raw_bytes == pdf_bytes
+        assert loaded_atts[0].doc_id == att_meta.doc_id
+
+        # Also verify iter_spooled_items handles legacy 'attachment' alongside 'page' & 'status_event'
+        legacy_att = AttachmentDownloadPayload(
+            doc_id="1" * 64,
+            canonical_url="https://hust.edu.vn/legacy.pdf",
+            subdomain="hust.edu.vn",
+            doc_type="pdf",
+            filename="legacy.pdf",
+            anchor_text="Legacy",
+            raw_bytes=b"%PDF-legacy",
+        )
+        status_evt = CrawlStatusEvent(
+            doc_id="2" * 64,
+            canonical_url="https://hust.edu.vn/missing",
+            http_status=404,
+            event_type="gone",
+        )
+        mixed_jsonl = tmp_path / "mixed.jsonl"
+        mixed_jsonl.write_text(
+            "\n".join(
+                [
+                    json.dumps(serialize_crawl_item(legacy_att)),
+                    json.dumps(serialize_crawl_item(status_evt)),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        mixed_loaded = list(iter_spooled_items(mixed_jsonl, load_attachment_bytes=True))
+        assert mixed_loaded == [legacy_att, status_evt]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hust_ssl_fallback_only_for_hust_domains_and_dynamic_context_factory(
+    tmp_path: Path,
+) -> None:
+    _, leaf_soict_pem, leaf_soict_key = _generate_ca_and_leaf(
+        "soict.hust.edu.vn", "soict.hust.edu.vn"
+    )
+    ca_pem, _, _ = _generate_ca_and_leaf("hust.edu.vn", "hust.edu.vn")
+    _, untrusted_hust_pem, untrusted_hust_key = _generate_ca_and_leaf(
+        "hust.edu.vn", "hust.edu.vn"
+    )
+
+    ca_bundle = tmp_path / "ca.pem"
+    ca_bundle.write_bytes(ca_pem)
+    factory = HustClientContextFactory(
+        allow_insecure_ssl_domains=(),
+        custom_ca_bundle=str(ca_bundle),
+    )
+
+    # Strict verification must reject untrusted soict.hust.edu.vn initially
+    with pytest.raises(SSL.Error):
+        _run_memory_tls_handshake(factory, "soict.hust.edu.vn", leaf_soict_pem, leaf_soict_key)
+
+    # Wire mock crawler.engine.downloader.contextFactory into HustSpider.from_crawler
+    from scrapy.crawler import Crawler
+
+    scrapy_settings = build_scrapy_settings(CrawlerSettings(), enable_playwright=True)
+    crawler = Crawler(HustSpider, scrapy_settings)
+    crawler.engine = SimpleNamespace(downloader=SimpleNamespace(contextFactory=factory))
+    spider = HustSpider.from_crawler(crawler, settings=CrawlerSettings())
+    assert spider._context_factory is factory
+    assert spider.allow_insecure_ssl_fallback_hust is True
+
+    # 1. Twisted ResponseFailed wrapping OpenSSL.SSL.Error on *.hust.edu.vn triggers fallback retry
+    hust_req = Request(
+        "https://soict.hust.edu.vn/vi/news",
+        priority=5,
+        meta={"anchor_text": "Tin SOICT"},
+    )
+    ssl_exc = SSL.Error([("SSL routines", "", "unable to get local issuer certificate")])
+    wrapped_failure = Failure(ResponseFailed([Failure(ssl_exc)]))
+    wrapped_failure.request = hust_req  # type: ignore[attr-defined]
+
+    out_retry = list(spider.handle_error(wrapped_failure))
+    assert len(out_retry) == 1
+    retry_req = out_retry[0]
+    assert isinstance(retry_req, Request)
+    assert retry_req.dont_filter is True
+    assert retry_req.meta["ssl_fallback_retried"] is True
+    assert retry_req.priority == 5
+    assert retry_req.meta["anchor_text"] == "Tin SOICT"
+    assert "soict.hust.edu.vn" in spider._auto_insecure_domains
+    assert factory.is_insecure_domain("soict.hust.edu.vn")
+    assert not factory.is_insecure_domain("hust.edu.vn")
+
+    # After dynamic fallback registration, soict.hust.edu.vn succeeds while hust.edu.vn remains strict
+    assert _run_memory_tls_handshake(factory, "soict.hust.edu.vn", leaf_soict_pem, leaf_soict_key) == []
+    with pytest.raises(SSL.Error):
+        _run_memory_tls_handshake(factory, "hust.edu.vn", untrusted_hust_pem, untrusted_hust_key)
+
+    # 2. Second failure on already-retried request emits transient_failure (no infinite loop)
+    second_failure = Failure(RuntimeError("SSL: CERTIFICATE_VERIFY_FAILED"))
+    second_failure.request = retry_req  # type: ignore[attr-defined]
+    second_out = list(spider.handle_error(second_failure))
+    assert len(second_out) == 1
+    assert isinstance(second_out[0], CrawlStatusEvent)
+    assert second_out[0].event_type == "transient_failure"
+
+    # 3. Playwright request on HUST SPA host updates ignore_https_errors=True on retry
+    pw_req = Request(
+        "https://sv-ctt.hust.edu.vn/#/thong-bao",
+        meta={
+            "playwright": True,
+            "playwright_context": "default",
+            "playwright_context_kwargs": {"ignore_https_errors": False},
+        },
+    )
+    pw_fail = Failure(RuntimeError("Page.goto: net::ERR_CERT_AUTHORITY_INVALID"))
+    pw_fail.request = pw_req  # type: ignore[attr-defined]
+    pw_out = list(spider.handle_error(pw_fail))
+    assert len(pw_out) == 1
+    pw_retry = pw_out[0]
+    assert isinstance(pw_retry, Request)
+    assert pw_retry.dont_filter is True
+    assert pw_retry.meta["ssl_fallback_retried"] is True
+    assert pw_retry.meta["playwright"] is True
+    assert pw_retry.meta["playwright_context"] == "insecure"
+    assert pw_retry.meta["playwright_context_kwargs"] == {"ignore_https_errors": True}
+
+    # 4. External domains and 127.0.0.1 MUST NEVER receive insecure SSL fallback
+    for forbidden_url in (
+        "https://external-evil.com/login",
+        "https://127.0.0.1:8443/local-test",
+    ):
+        ext_req = Request(forbidden_url)
+        ext_fail = Failure(RuntimeError("self-signed certificate in certificate chain"))
+        ext_fail.request = ext_req  # type: ignore[attr-defined]
+        ext_out = list(spider.handle_error(ext_fail))
+        assert len(ext_out) == 1
+        assert isinstance(ext_out[0], CrawlStatusEvent)
+        assert ext_out[0].event_type == "transient_failure"
+        host = extract_subdomain(forbidden_url)
+        assert not factory.is_insecure_domain(host)
+        assert host not in spider._auto_insecure_domains
+
+    # 5. Respect allow_insecure_ssl_fallback_hust=False even for HUST domains
+    strict_settings = SimpleNamespace(
+        seed_urls=DEFAULT_SEED_URLS,
+        spa_domains=DEFAULT_SPA_DOMAINS,
+        allow_insecure_ssl_domains=(),
+        allow_insecure_ssl_fallback_hust=False,
+        max_attachment_bytes=1024,
+        max_pages_per_subdomain=0,
+    )
+    strict_factory = HustClientContextFactory()
+    strict_spider = HustSpider(settings=strict_settings)  # type: ignore[arg-type]
+    strict_spider._context_factory = strict_factory
+    strict_req = Request("https://ctt.hust.edu.vn/")
+    strict_fail = Failure(RuntimeError("CERTIFICATE_VERIFY_FAILED"))
+    strict_fail.request = strict_req  # type: ignore[attr-defined]
+    strict_out = list(strict_spider.handle_error(strict_fail))
+    assert len(strict_out) == 1
+    assert isinstance(strict_out[0], CrawlStatusEvent)
+    assert strict_out[0].event_type == "transient_failure"
+    assert not strict_factory.is_insecure_domain("ctt.hust.edu.vn")
+
+    # 6. Late resolution via Scrapy 2.13 download handler _contextFactory on spider_opened
+    handler_factory = HustClientContextFactory()
+    late_crawler = Crawler(HustSpider, scrapy_settings)
+    late_spider = HustSpider.from_crawler(late_crawler, settings=CrawlerSettings())
+    assert late_spider._context_factory is None
+    late_crawler.engine = SimpleNamespace(
+        downloader=SimpleNamespace(
+            handlers=SimpleNamespace(_handlers={"https": SimpleNamespace(_contextFactory=handler_factory)})
+        )
+    )
+    late_spider._on_spider_opened(late_spider)
+    assert late_spider._context_factory is handler_factory
+
+    # 7. max_pages_per_subdomain caps newly scheduled child links once quota is reached
+    capped_settings = SimpleNamespace(
+        seed_urls=DEFAULT_SEED_URLS,
+        spa_domains=DEFAULT_SPA_DOMAINS,
+        allow_insecure_ssl_domains=(),
+        allow_insecure_ssl_fallback_hust=True,
+        max_attachment_bytes=1024,
+        max_pages_per_subdomain=1,
+    )
+    capped_spider = HustSpider(settings=capped_settings)  # type: ignore[arg-type]
+    assert capped_spider._build_request("https://soict.hust.edu.vn/p1") is not None
+    capped_spider._subdomain_page_counts["soict.hust.edu.vn"] = 1
+    assert capped_spider._build_request("https://soict.hust.edu.vn/p2") is None
+    assert capped_spider._build_request("https://hust.edu.vn/p1") is not None

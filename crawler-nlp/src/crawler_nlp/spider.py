@@ -6,11 +6,13 @@ import json
 import logging
 import os
 import re
+import ssl
 import subprocess
 import sys
 import tempfile
 import unicodedata
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +66,12 @@ from crawler_nlp.url_utils import (
     extract_subdomain,
     is_allowed_hust_url,
 )
+
+try:
+    from crawler_nlp.url_utils import is_crawler_trap
+except ImportError:  # pragma: no cover - fallback until url_utils.is_crawler_trap lands
+    def is_crawler_trap(url: str) -> bool:
+        return False
 
 logger = logging.getLogger(__name__)
 
@@ -170,9 +178,178 @@ def _coerce_domain_list(raw: Any) -> tuple[str, ...]:
     return tuple(str(item).strip().lower() for item in items if str(item).strip())
 
 
+def _matches_domain_pattern(host: str, patterns: Iterable[str]) -> bool:
+    for pattern in patterns:
+        if pattern.startswith("*."):
+            suffix = pattern[2:]
+            if host == suffix or host.endswith(f".{suffix}"):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
 def compute_content_hash(title_raw: str, content_raw: str) -> str:
     """Compute SHA-256 content_hash matching crawler_nlp.ingest_json."""
     return hashlib.sha256(f"{title_raw}\n{content_raw}".encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class SpooledAttachment:
+    """Disk-spooled attachment metadata whose raw bytes live on disk."""
+
+    doc_id: str
+    canonical_url: str
+    subdomain: str
+    doc_type: str
+    filename: str
+    anchor_text: str
+    spool_path: Path
+    etag: str | None = None
+    last_modified: str | None = None
+    http_status: int = 200
+    crawled_at: datetime | None = None
+    extended_text: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.spool_path, Path):
+            object.__setattr__(self, "spool_path", Path(self.spool_path))
+
+    def read_bytes(self) -> bytes:
+        """Read raw attachment bytes from the spooled file on disk."""
+        return self.spool_path.read_bytes()
+
+    def to_payload(self) -> AttachmentDownloadPayload:
+        """Load raw bytes from disk and build an AttachmentDownloadPayload."""
+        return AttachmentDownloadPayload(
+            doc_id=self.doc_id,
+            canonical_url=self.canonical_url,
+            subdomain=self.subdomain,
+            doc_type=self.doc_type,
+            filename=self.filename,
+            anchor_text=self.anchor_text,
+            raw_bytes=self.read_bytes(),
+            etag=self.etag,
+            last_modified=self.last_modified,
+            http_status=self.http_status,
+            crawled_at=self.crawled_at,
+            extended_text=self.extended_text,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SpiderStreamResult:
+    """Result descriptor returned by run_spider_stream."""
+
+    jsonl_path: Path
+    spool_dir: Path
+    pages_crawled: int
+    items_count: int
+
+
+def should_abort_playwright_request(request: Any) -> bool:
+    """Abort non-content Playwright asset requests (images, media, fonts)."""
+    raw_type = getattr(request, "resource_type", None) or ""
+    return str(raw_type).strip().lower() in {"image", "media", "font"}
+
+
+def _format_utc_iso(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.isoformat()
+
+
+def _spool_attachment_to_disk(
+    item: AttachmentDownloadPayload,
+    spool_dir: Path,
+) -> SpooledAttachment:
+    """Persist attachment bytes directly to disk under spool_dir without base64."""
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    safe_doc_id = re.sub(r"[^a-zA-Z0-9_-]+", "", item.doc_id) or compute_doc_id(item.canonical_url)
+    safe_ext = re.sub(r"[^a-zA-Z0-9]+", "", item.doc_type) or "bin"
+    spool_path = spool_dir / f"{safe_doc_id}.{safe_ext}"
+    spool_path.write_bytes(item.raw_bytes)
+    return SpooledAttachment(
+        doc_id=item.doc_id,
+        canonical_url=item.canonical_url,
+        subdomain=item.subdomain,
+        doc_type=item.doc_type,
+        filename=item.filename,
+        anchor_text=item.anchor_text,
+        spool_path=spool_path,
+        etag=item.etag,
+        last_modified=item.last_modified,
+        http_status=item.http_status,
+        crawled_at=item.crawled_at,
+        extended_text=item.extended_text,
+    )
+
+
+def _serialize_spooled_record(item: Any, spool_dir: Path) -> dict[str, Any]:
+    if isinstance(item, AttachmentDownloadPayload):
+        spooled = _spool_attachment_to_disk(item, spool_dir)
+    elif isinstance(item, SpooledAttachment):
+        spooled = item
+    else:
+        return serialize_crawl_item(item)
+
+    return {
+        "kind": "attachment_spool",
+        "doc_id": spooled.doc_id,
+        "canonical_url": spooled.canonical_url,
+        "subdomain": spooled.subdomain,
+        "doc_type": spooled.doc_type,
+        "filename": spooled.filename,
+        "anchor_text": spooled.anchor_text,
+        "spool_path": str(spooled.spool_path),
+        "etag": spooled.etag,
+        "last_modified": spooled.last_modified,
+        "http_status": spooled.http_status,
+        "crawled_at": _format_utc_iso(spooled.crawled_at),
+        "extended_text": spooled.extended_text,
+    }
+
+
+def iter_spooled_items(
+    jsonl_path: Path | str,
+    *,
+    load_attachment_bytes: bool = False,
+) -> Iterator[CrawlItem | SpooledAttachment]:
+    """Stream deserialized crawl items from a JSONL file produced by the spider."""
+    path = Path(jsonl_path)
+    with path.open("r", encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            data = json.loads(line)
+            kind = data.get("kind")
+            if kind in ("page", "status_event"):
+                yield deserialize_crawl_item(data)
+            elif kind == "attachment_spool":
+                spooled = SpooledAttachment(
+                    doc_id=str(data["doc_id"]),
+                    canonical_url=str(data["canonical_url"]),
+                    subdomain=str(data["subdomain"]),
+                    doc_type=str(data["doc_type"]),
+                    filename=str(data["filename"]),
+                    anchor_text=str(data["anchor_text"]),
+                    spool_path=Path(data["spool_path"]),
+                    etag=data.get("etag"),
+                    last_modified=data.get("last_modified"),
+                    http_status=int(data["http_status"]),
+                    crawled_at=_parse_iso_datetime(data.get("crawled_at")),
+                    extended_text=str(data.get("extended_text") or ""),
+                )
+                yield spooled.to_payload() if load_attachment_bytes else spooled
+            elif kind == "attachment":
+                yield deserialize_crawl_item(data)
+            else:
+                raise ValueError(f"Unknown spooled crawl item kind: {kind!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,6 +612,7 @@ class HustClientContextFactory(_ScrapyClientContextFactory):
         self.allow_insecure_ssl_domains: frozenset[str] = frozenset(
             _coerce_domain_list(allow_insecure_ssl_domains)
         )
+        self.dynamic_insecure_domains: set[str] = set()
         cleaned_ca = (
             custom_ca_bundle.strip()
             if isinstance(custom_ca_bundle, str) and custom_ca_bundle.strip()
@@ -478,19 +656,20 @@ class HustClientContextFactory(_ScrapyClientContextFactory):
             **kwargs,
         )
 
+    def add_insecure_domain(self, hostname: str) -> None:
+        """Dynamically allow insecure TLS fallback for a single hostname at runtime."""
+        host = hostname.strip().lower().rstrip(".")
+        if host:
+            self.dynamic_insecure_domains.add(host)
+
     def is_insecure_domain(self, hostname: str) -> bool:
-        """Return True iff hostname is explicitly configured for insecure TLS fallback."""
+        """Return True iff hostname is explicitly or dynamically marked for insecure TLS."""
         host = hostname.strip().lower().rstrip(".")
         if not host:
             return False
-        for pattern in self.allow_insecure_ssl_domains:
-            if pattern.startswith("*."):
-                suffix = pattern[2:]
-                if host == suffix or host.endswith(f".{suffix}"):
-                    return True
-            elif host == pattern:
-                return True
-        return False
+        if host in self.dynamic_insecure_domains:
+            return True
+        return _matches_domain_pattern(host, self.allow_insecure_ssl_domains)
 
     def creatorForNetloc(self, hostname: bytes, port: int) -> ClientTLSOptions:
         host_str = hostname.decode("ascii", errors="ignore").lower()
@@ -533,6 +712,54 @@ def _normalize_known_urls(
     return normalized
 
 
+def _is_ssl_verification_failure(failure: Failure) -> bool:
+    """Return True if a Twisted Failure (including ResponseFailed.reasons) is a cert verification error."""
+    markers = (
+        "certificate_verify_failed",
+        "certificate verify failed",
+        "unable to get local issuer certificate",
+        "self-signed certificate",
+        "self signed certificate",
+        "unable to verify the first certificate",
+        "err_cert_authority_invalid",
+        "err_cert_invalid",
+        "err_cert_common_name_invalid",
+        "err_cert_date_invalid",
+    )
+    queue: list[Any] = [failure]
+    seen: set[int] = set()
+    while queue:
+        current = queue.pop(0)
+        if current is None:
+            continue
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+
+        if isinstance(current, Failure):
+            queue.append(current.value)
+            continue
+
+        if isinstance(current, (SSL.Error, ssl.SSLCertVerificationError)):
+            return True
+
+        msg = f"{type(current).__name__}: {current}".lower()
+        if any(marker in msg for marker in markers):
+            return True
+
+        reasons = getattr(current, "reasons", None)
+        if isinstance(reasons, Iterable) and not isinstance(reasons, (str, bytes)):
+            queue.extend(reasons)
+        cause = getattr(current, "__cause__", None)
+        if cause is not None:
+            queue.append(cause)
+        context = getattr(current, "__context__", None)
+        if context is not None:
+            queue.append(context)
+    return False
+
+
 class HustSpider(scrapy.Spider):
     """Scrapy 2.13+ async spider with selective Playwright rendering and attachment prioritization."""
 
@@ -546,6 +773,7 @@ class HustSpider(scrapy.Spider):
         known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None = None,
         allow_hosts: Sequence[str] | None = None,
         enable_playwright: bool = True,
+        collect_in_memory: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -564,14 +792,78 @@ class HustSpider(scrapy.Spider):
         self.insecure_ssl_domains: frozenset[str] = frozenset(
             self.crawler_settings.allow_insecure_ssl_domains
         )
+        self.allow_insecure_ssl_fallback_hust: bool = bool(
+            getattr(self.crawler_settings, "allow_insecure_ssl_fallback_hust", True)
+        )
+        self.max_pages_per_subdomain: int = max(
+            0, int(getattr(self.crawler_settings, "max_pages_per_subdomain", 0))
+        )
         self.enable_playwright: bool = bool(enable_playwright)
+        self.collect_in_memory: bool = bool(collect_in_memory)
         self.collected_items: list[CrawlItem] = []
         self.pages_crawled: int = 0
+        self._subdomain_page_counts: dict[str, int] = {}
+        self._auto_insecure_domains: set[str] = set()
+        self._context_factory: Any = None
+
+    @staticmethod
+    def _find_context_factory(crawler: Any) -> Any:
+        if crawler is None:
+            return None
+        try:
+            engine = getattr(crawler, "engine", None)
+        except (AttributeError, RuntimeError):
+            engine = None
+        if engine is None:
+            return None
+        try:
+            downloader = getattr(engine, "downloader", None)
+        except (AttributeError, RuntimeError):
+            downloader = None
+        if downloader is None:
+            return None
+        direct = getattr(downloader, "contextFactory", None)
+        if direct is not None:
+            return direct
+        handlers = getattr(downloader, "handlers", None)
+        loaded = getattr(handlers, "_handlers", None)
+        if isinstance(loaded, Mapping):
+            for scheme in ("https", "http"):
+                handler = loaded.get(scheme)
+                if handler is None:
+                    continue
+                cf = getattr(handler, "_contextFactory", None) or getattr(
+                    handler, "contextFactory", None
+                )
+                if cf is not None:
+                    return cf
+        return None
+
+    def _resolve_context_factory(self) -> Any:
+        if self._context_factory is not None:
+            return self._context_factory
+        crawler = getattr(self, "crawler", None)
+        found = self._find_context_factory(crawler)
+        if found is not None:
+            self._context_factory = found
+        return found
+
+    def _on_spider_opened(self, spider: scrapy.Spider | None = None, **_: Any) -> None:
+        if spider is not None and spider is not self:
+            return
+        self._resolve_context_factory()
 
     @classmethod
     def from_crawler(cls, crawler: Crawler, *args: Any, **kwargs: Any) -> Self:
         spider = super().from_crawler(crawler, *args, **kwargs)
+        if "settings" not in kwargs and "ALLOW_INSECURE_SSL_FALLBACK_HUST" in crawler.settings:
+            spider.allow_insecure_ssl_fallback_hust = crawler.settings.getbool(
+                "ALLOW_INSECURE_SSL_FALLBACK_HUST",
+                spider.allow_insecure_ssl_fallback_hust,
+            )
+        spider._context_factory = spider._find_context_factory(crawler)
         crawler.signals.connect(spider._on_headers_received, signal=signals.headers_received)
+        crawler.signals.connect(spider._on_spider_opened, signal=signals.spider_opened)
         return spider
 
     def _on_headers_received(
@@ -635,14 +927,11 @@ class HustSpider(scrapy.Spider):
 
     def _is_insecure_host(self, hostname: str) -> bool:
         host = hostname.strip().lower().rstrip(".")
-        for pattern in self.insecure_ssl_domains:
-            if pattern.startswith("*."):
-                suffix = pattern[2:]
-                if host == suffix or host.endswith(f".{suffix}"):
-                    return True
-            elif host == pattern:
-                return True
-        return False
+        if not host:
+            return False
+        if host in self._auto_insecure_domains:
+            return True
+        return _matches_domain_pattern(host, self.insecure_ssl_domains)
 
     def _build_request(
         self,
@@ -660,8 +949,18 @@ class HustSpider(scrapy.Spider):
             return None
 
         canon_url = canonicalize_url(raw_url)
+        if is_crawler_trap(canon_url):
+            return None
         doc_type = detect_doc_type(canon_url)
         if doc_type is None:
+            return None
+
+        host = extract_subdomain(canon_url)
+        if (
+            not dont_filter
+            and self.max_pages_per_subdomain > 0
+            and self._subdomain_page_counts.get(host, 0) >= self.max_pages_per_subdomain
+        ):
             return None
 
         is_attachment = doc_type in DOCUMENT_EXTENSIONS
@@ -670,8 +969,6 @@ class HustSpider(scrapy.Spider):
             if priority is not None
             else (ATTACHMENT_PRIORITY if is_attachment else HTML_PRIORITY)
         )
-
-        host = extract_subdomain(canon_url)
         if not self.enable_playwright or is_attachment:
             use_playwright = False
         elif force_playwright is not None:
@@ -725,6 +1022,9 @@ class HustSpider(scrapy.Spider):
                 logger.warning("Skipping out-of-scope seed URL: %s", raw_seed)
                 continue
             canon = canonicalize_url(raw_seed)
+            if is_crawler_trap(canon):
+                logger.info("Skipping crawler trap seed URL: %s", canon)
+                continue
             if canon in seen:
                 continue
             seen.add(canon)
@@ -739,7 +1039,8 @@ class HustSpider(scrapy.Spider):
                 yield req
 
     def _emit(self, item: CrawlItem) -> CrawlItem:
-        self.collected_items.append(item)
+        if self.collect_in_memory:
+            self.collected_items.append(item)
         return item
 
     def _yield_child_links(self, links: Sequence[ExtractedLink]) -> list[Request]:
@@ -749,6 +1050,8 @@ class HustSpider(scrapy.Spider):
             if not self.is_url_in_scope(link.url):
                 continue
             canon = canonicalize_url(link.url)
+            if is_crawler_trap(canon):
+                continue
             if canon in seen_canonical:
                 continue
             seen_canonical.add(canon)
@@ -768,14 +1071,18 @@ class HustSpider(scrapy.Spider):
             logger.warning("Dropping off-scope response after redirect: %s", response.url)
             return
 
+        canonical_url = canonicalize_url(response.url)
+        doc_id = compute_doc_id(canonical_url)
+        subdomain = extract_subdomain(canonical_url)
+
         if not response.meta.get("playwright_retried") and not response.meta.get(
             "playwright_fallback_to_http"
         ):
             self.pages_crawled += 1
-
-        canonical_url = canonicalize_url(response.url)
-        doc_id = compute_doc_id(canonical_url)
-        subdomain = extract_subdomain(canonical_url)
+            if subdomain:
+                self._subdomain_page_counts[subdomain] = (
+                    self._subdomain_page_counts.get(subdomain, 0) + 1
+                )
         etag = _decode_header(response.headers, "ETag", max_len=255)
         last_modified = _decode_header(response.headers, "Last-Modified", max_len=255)
         known = self.known_urls.get(canonical_url)
@@ -941,6 +1248,41 @@ class HustSpider(scrapy.Spider):
             logger.info("Skipped oversized download: %s", request.url)
             return
 
+        if (
+            self.allow_insecure_ssl_fallback_hust
+            and not request.meta.get("ssl_fallback_retried")
+            and is_allowed_hust_url(request.url)
+            and _is_ssl_verification_failure(failure)
+        ):
+            host = extract_subdomain(request.url)
+            if host:
+                self._auto_insecure_domains.add(host)
+                context_factory = self._resolve_context_factory()
+                if context_factory is not None and hasattr(
+                    context_factory, "add_insecure_domain"
+                ):
+                    context_factory.add_insecure_domain(host)
+                logger.warning(
+                    "TLS verification failed for HUST host %s (%s); retrying once with controlled insecure SSL fallback",
+                    host,
+                    failure.value,
+                )
+                retry_meta = dict(request.meta)
+                retry_meta["ssl_fallback_retried"] = True
+                retry_meta["handle_httpstatus_all"] = True
+                if retry_meta.get("playwright"):
+                    retry_meta["playwright_context"] = "insecure"
+                    ctx_kwargs = dict(retry_meta.get("playwright_context_kwargs") or {})
+                    ctx_kwargs["ignore_https_errors"] = True
+                    retry_meta["playwright_context_kwargs"] = ctx_kwargs
+                yield request.replace(
+                    callback=request.callback or self.parse,
+                    errback=request.errback or self.handle_error,
+                    dont_filter=True,
+                    meta=retry_meta,
+                )
+                return
+
         if request.meta.get("playwright_retried") and "static_fallback_payload" in request.meta:
             logger.warning(
                 "Playwright fallback failed for %s (%s); keeping static HTML payload",
@@ -1011,14 +1353,37 @@ def build_scrapy_settings(
     log_level: str = "WARNING",
 ) -> dict[str, Any]:
     """Build Scrapy settings dictionary honoring CrawlerSettings."""
+    global_concurrent = max(
+        1,
+        int(
+            getattr(
+                settings,
+                "global_concurrent_requests",
+                32 if settings.concurrent_requests == 8 else settings.concurrent_requests,
+            )
+        ),
+    )
+    per_domain_concurrent = max(
+        1,
+        int(getattr(settings, "per_domain_concurrent_requests", 3)),
+    )
+    allow_ssl_fallback = bool(
+        getattr(settings, "allow_insecure_ssl_fallback_hust", True)
+    )
+    autothrottle_start_delay = max(0.25, float(settings.download_delay))
+
     scrapy_settings: dict[str, Any] = {
         "BOT_NAME": "hust_crawler",
         "USER_AGENT": "HUSTSearchBot/1.0 (+https://hust.edu.vn)",
         "ROBOTSTXT_OBEY": True,
         "DEPTH_LIMIT": settings.max_depth,
         "DOWNLOAD_DELAY": settings.download_delay,
-        "CONCURRENT_REQUESTS": settings.concurrent_requests,
-        "CONCURRENT_REQUESTS_PER_DOMAIN": settings.concurrent_requests,
+        "CONCURRENT_REQUESTS": global_concurrent,
+        "CONCURRENT_REQUESTS_PER_DOMAIN": per_domain_concurrent,
+        "AUTOTHROTTLE_ENABLED": True,
+        "AUTOTHROTTLE_START_DELAY": autothrottle_start_delay,
+        "AUTOTHROTTLE_MAX_DELAY": 10.0,
+        "AUTOTHROTTLE_TARGET_CONCURRENCY": float(per_domain_concurrent),
         "DOWNLOAD_TIMEOUT": 30,
         "RETRY_TIMES": 1,
         "HTTPERROR_ALLOW_ALL": True,
@@ -1027,13 +1392,14 @@ def build_scrapy_settings(
         "TELNETCONSOLE_ENABLED": False,
         "LOG_LEVEL": log_level,
         "TWISTED_REACTOR": "twisted.internet.asyncioreactor.AsyncioSelectorReactor",
-        "SCHEDULER_PRIORITY_QUEUE": "scrapy.pqueues.ScrapyPriorityQueue",
+        "SCHEDULER_PRIORITY_QUEUE": "scrapy.pqueues.DownloaderAwarePriorityQueue",
         "REQUEST_FINGERPRINTER_CLASS": "crawler_nlp.spider.HustRequestFingerprinter",
         "DOWNLOADER_CLIENTCONTEXTFACTORY": "crawler_nlp.spider.HustClientContextFactory",
         "DOWNLOADER_MIDDLEWARES": {
             "crawler_nlp.spider.HustScopeDownloaderMiddleware": 543,
         },
         "ALLOW_INSECURE_SSL_DOMAINS": list(settings.allow_insecure_ssl_domains),
+        "ALLOW_INSECURE_SSL_FALLBACK_HUST": allow_ssl_fallback,
         "CUSTOM_CA_BUNDLE": settings.custom_ca_bundle,
     }
     if settings.max_pages > 0:
@@ -1047,8 +1413,79 @@ def build_scrapy_settings(
         scrapy_settings["PLAYWRIGHT_BROWSER_TYPE"] = "chromium"
         scrapy_settings["PLAYWRIGHT_LAUNCH_OPTIONS"] = {"headless": True}
         scrapy_settings["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"] = 30000
+        scrapy_settings["PLAYWRIGHT_ABORT_REQUEST"] = (
+            "crawler_nlp.spider.should_abort_playwright_request"
+        )
 
     return scrapy_settings
+
+
+def _execute_spider_in_process(
+    settings: CrawlerSettings,
+    *,
+    seeds: Sequence[str] | None = None,
+    known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None = None,
+    allow_hosts: Sequence[str] | None = None,
+    enable_playwright: bool = True,
+    jsonl_output_path: Path | None = None,
+    attachment_spool_dir: Path | None = None,
+) -> tuple[list[CrawlItem], int, int]:
+    """Run Scrapy CrawlerProcess once inside the current process (single-reactor safe)."""
+    scrapy_settings = build_scrapy_settings(settings, enable_playwright=enable_playwright)
+    process = CrawlerProcess(scrapy_settings, install_root_handler=False)
+    crawler = process.create_crawler(HustSpider)
+
+    collected: list[CrawlItem] = []
+    items_count = 0
+
+    with ExitStack() as stack:
+        if jsonl_output_path is not None:
+            jsonl_path = Path(jsonl_output_path)
+            jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+            spool_dir = (
+                Path(attachment_spool_dir)
+                if attachment_spool_dir is not None
+                else jsonl_path.parent / "spool"
+            )
+            spool_dir.mkdir(parents=True, exist_ok=True)
+            jsonl_fh = stack.enter_context(jsonl_path.open("w", encoding="utf-8"))
+
+            def _on_item_scraped(item: Any, response: Any, spider: scrapy.Spider) -> None:
+                nonlocal items_count
+                record = _serialize_spooled_record(item, spool_dir)
+                jsonl_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                jsonl_fh.flush()
+                items_count += 1
+
+            collect_in_memory = False
+        else:
+            def _on_item_scraped(item: Any, response: Any, spider: scrapy.Spider) -> None:
+                nonlocal items_count
+                collected.append(item)
+                items_count += 1
+
+            collect_in_memory = True
+
+        crawler.signals.connect(_on_item_scraped, signal=signals.item_scraped)
+        process.crawl(
+            crawler,
+            settings=settings,
+            seeds=seeds,
+            known_urls=known_urls,
+            allow_hosts=allow_hosts,
+            enable_playwright=enable_playwright,
+            collect_in_memory=collect_in_memory,
+        )
+        process.start()
+
+    spider = cast("HustSpider | None", crawler.spider)
+    pages_crawled = spider.pages_crawled if spider is not None else (
+        items_count if jsonl_output_path is not None else len(collected)
+    )
+    if jsonl_output_path is None and not collected and spider is not None and spider.collected_items:
+        collected.extend(spider.collected_items)
+        items_count = len(collected)
+    return collected, pages_crawled, items_count
 
 
 def _run_spider_in_process(
@@ -1058,49 +1495,43 @@ def _run_spider_in_process(
     known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None = None,
     allow_hosts: Sequence[str] | None = None,
     enable_playwright: bool = True,
+    jsonl_output_path: Path | None = None,
+    attachment_spool_dir: Path | None = None,
 ) -> tuple[list[CrawlItem], int]:
     """Run Scrapy CrawlerProcess once inside the current process (single-reactor safe)."""
-    scrapy_settings = build_scrapy_settings(settings, enable_playwright=enable_playwright)
-    process = CrawlerProcess(scrapy_settings, install_root_handler=False)
-    crawler = process.create_crawler(HustSpider)
-
-    collected: list[CrawlItem] = []
-
-    def _on_item_scraped(item: Any, response: Any, spider: scrapy.Spider) -> None:
-        collected.append(item)
-
-    crawler.signals.connect(_on_item_scraped, signal=signals.item_scraped)
-    process.crawl(
-        crawler,
-        settings=settings,
+    collected, pages_crawled, _ = _execute_spider_in_process(
+        settings,
         seeds=seeds,
         known_urls=known_urls,
         allow_hosts=allow_hosts,
         enable_playwright=enable_playwright,
+        jsonl_output_path=jsonl_output_path,
+        attachment_spool_dir=attachment_spool_dir,
     )
-    process.start()
-    spider = cast("HustSpider | None", crawler.spider)
-    pages_crawled = spider.pages_crawled if spider is not None else len(collected)
-    if not collected and spider is not None and spider.collected_items:
-        collected.extend(spider.collected_items)
     return collected, pages_crawled
 
 
-def run_spider_collect(
+def run_spider_stream(
     settings: CrawlerSettings,
     *,
+    output_dir: Path,
     seeds: Sequence[str] | None = None,
     known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None = None,
     allow_hosts: Sequence[str] | None = None,
     enable_playwright: bool = True,
     timeout_seconds: float | None = None,
-) -> tuple[list[CrawlItem], int]:
-    """Execute a crawl cycle in an isolated Python subprocess so repeated runs never hit ReactorNotRestartable."""
+) -> SpiderStreamResult:
+    """Execute a crawl cycle in a subprocess streaming JSONL and disk-spooled attachments."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = out_dir / "items.jsonl"
+    spool_dir = out_dir / "spool"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+
     serialized_known: dict[str, dict[str, Any]] = {
         url_key: model.to_dict()
         for url_key, model in _normalize_known_urls(known_urls).items()
     }
-
     payload = {
         "settings": settings.to_dict(),
         "seeds": list(seeds) if seeds is not None else None,
@@ -1109,10 +1540,10 @@ def run_spider_collect(
         "enable_playwright": bool(enable_playwright),
     }
 
-    with tempfile.TemporaryDirectory(prefix="hust_spider_") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        in_path = tmp_path / "input.json"
-        out_path = tmp_path / "output.json"
+    with tempfile.TemporaryDirectory(prefix="hust_spider_ipc_") as ipc_dir:
+        ipc_path = Path(ipc_dir)
+        in_path = ipc_path / "input.json"
+        meta_path = ipc_path / "meta.json"
         in_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
         env = os.environ.copy()
@@ -1130,8 +1561,12 @@ def run_spider_collect(
                 "crawler_nlp.spider",
                 "--worker-input",
                 str(in_path),
+                "--worker-jsonl",
+                str(jsonl_path),
+                "--spool-dir",
+                str(spool_dir),
                 "--worker-output",
-                str(out_path),
+                str(meta_path),
             ],
             env=env,
             capture_output=True,
@@ -1147,17 +1582,54 @@ def run_spider_collect(
                 f"{proc.stderr.strip() or proc.stdout.strip()}"
             )
 
-        result_data = json.loads(out_path.read_text(encoding="utf-8"))
-        items = [deserialize_crawl_item(entry) for entry in result_data.get("items", [])]
-        pages_crawled = int(result_data.get("pages_crawled", 0))
-        return items, pages_crawled
+        meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return SpiderStreamResult(
+            jsonl_path=jsonl_path,
+            spool_dir=spool_dir,
+            pages_crawled=int(meta_data.get("pages_crawled", 0)),
+            items_count=int(meta_data.get("items_count", 0)),
+        )
+
+
+def run_spider_collect(
+    settings: CrawlerSettings,
+    *,
+    seeds: Sequence[str] | None = None,
+    known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None = None,
+    allow_hosts: Sequence[str] | None = None,
+    enable_playwright: bool = True,
+    timeout_seconds: float | None = None,
+) -> tuple[list[CrawlItem], int]:
+    """Execute a crawl cycle via streaming + disk spool and materialize items for callers."""
+    with tempfile.TemporaryDirectory(prefix="hust_spider_") as tmp_dir:
+        stream_result = run_spider_stream(
+            settings,
+            output_dir=Path(tmp_dir),
+            seeds=seeds,
+            known_urls=known_urls,
+            allow_hosts=allow_hosts,
+            enable_playwright=enable_playwright,
+            timeout_seconds=timeout_seconds,
+        )
+        items = list(
+            iter_spooled_items(
+                stream_result.jsonl_path,
+                load_attachment_bytes=True,
+            )
+        )
+        return cast("list[CrawlItem]", items), stream_result.pages_crawled
 
 
 def _worker_cli(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="HUST Scrapy worker subprocess")
     parser.add_argument("--worker-input", type=Path, required=True)
-    parser.add_argument("--worker-output", type=Path, required=True)
+    parser.add_argument("--worker-output", type=Path, required=False, default=None)
+    parser.add_argument("--worker-jsonl", type=Path, required=False, default=None)
+    parser.add_argument("--spool-dir", type=Path, required=False, default=None)
     args = parser.parse_args(argv)
+
+    if args.worker_output is None and args.worker_jsonl is None:
+        parser.error("Either --worker-output or --worker-jsonl must be provided.")
 
     raw_input = json.loads(args.worker_input.read_text(encoding="utf-8"))
     settings = CrawlerSettings.from_dict(raw_input["settings"])
@@ -1166,7 +1638,31 @@ def _worker_cli(argv: Sequence[str] | None = None) -> int:
     allow_hosts = raw_input.get("allow_hosts")
     enable_playwright = bool(raw_input.get("enable_playwright", True))
 
-    items, pages_crawled = _run_spider_in_process(
+    if args.worker_jsonl is not None:
+        _, pages_crawled, items_count = _execute_spider_in_process(
+            settings,
+            seeds=seeds,
+            known_urls=known_urls,
+            allow_hosts=allow_hosts,
+            enable_playwright=enable_playwright,
+            jsonl_output_path=args.worker_jsonl,
+            attachment_spool_dir=args.spool_dir,
+        )
+        if args.worker_output is not None:
+            args.worker_output.parent.mkdir(parents=True, exist_ok=True)
+            args.worker_output.write_text(
+                json.dumps(
+                    {
+                        "pages_crawled": pages_crawled,
+                        "items_count": items_count,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        return 0
+
+    items, pages_crawled, _ = _execute_spider_in_process(
         settings,
         seeds=seeds,
         known_urls=known_urls,
@@ -1177,6 +1673,8 @@ def _worker_cli(argv: Sequence[str] | None = None) -> int:
         "pages_crawled": pages_crawled,
         "items": [serialize_crawl_item(item) for item in items],
     }
+    assert args.worker_output is not None
+    args.worker_output.parent.mkdir(parents=True, exist_ok=True)
     args.worker_output.write_text(
         json.dumps(output_payload, ensure_ascii=False),
         encoding="utf-8",
