@@ -32,6 +32,8 @@ data/
 lucene-index/
 *.log
 all_extracted_results.json
+all_extracted_results_enriched.json
+exports/
 
 # Local Agent Scratch (optional: remove if you want tickets tracked in git)
 .scratch/

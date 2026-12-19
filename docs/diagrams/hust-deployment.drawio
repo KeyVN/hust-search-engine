@@ -1,0 +1,242 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" modified="2026-12-16T04:42:00.000Z" agent="HUST-Search-Engine" version="24.7.17" type="device">
+  <diagram id="page-deployment" name="1. Sơ đồ triển khai">
+    <mxGraphModel dx="1420" dy="980" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1360" pageHeight="1000" background="#FFFFFF" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title_block" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;text-align:left;&quot;&gt;&lt;div style=&quot;font-size:19px;font-weight:700;color:#0F172A;&quot;&gt;Sơ đồ triển khai hệ thống thu thập và tìm kiếm — HUST Search Engine&lt;/div&gt;&lt;div style=&quot;font-size:11.5px;color:#475569;margin-top:3px;&quot;&gt;Docker Compose · 4 container · 3 named volumes · 5 bảng PostgreSQL · đối chiếu mã nguồn commit 669db95&lt;/div&gt;&lt;/div&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="16" width="1240" height="52" as="geometry" />
+        </mxCell>
+        <mxCell id="frame_docker" value="Docker Compose · Mạng cầu nối nội bộ (bridge mặc định)" style="rounded=1;arcSize=3;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#64748B;strokeWidth=1.5;dashed=1;dashPattern=8 4;align=left;verticalAlign=top;spacingLeft=14;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=12;fontStyle=1;fontColor=#334155;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="244" width="1240" height="504" as="geometry" />
+        </mxCell>
+        <mxCell id="frame_crawl" value="Hệ thống thu thập (Crawling &amp;amp; NLP)" style="rounded=1;arcSize=4;whiteSpace=wrap;html=1;fillColor=#ECFDF5;fillOpacity=45;strokeColor=#059669;strokeWidth=1.3;dashed=1;dashPattern=5 4;align=left;verticalAlign=top;spacingLeft=12;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=11;fontStyle=1;fontColor=#047857;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="64" y="284" width="640" height="326" as="geometry" />
+        </mxCell>
+        <mxCell id="frame_search" value="Hệ thống tìm kiếm (Search &amp;amp; Lucene)" style="rounded=1;arcSize=4;whiteSpace=wrap;html=1;fillColor=#ECFEFF;fillOpacity=45;strokeColor=#0891B2;strokeWidth=1.3;dashed=1;dashPattern=5 4;align=left;verticalAlign=top;spacingLeft=12;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=11;fontStyle=1;fontColor=#0E7490;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="940" y="284" width="316" height="326" as="geometry" />
+        </mxCell>
+        <mxCell id="hust_web" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#475569;margin-bottom:2px;&quot;&gt;Nguồn công khai&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Hệ thống web HUST&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;*.hust.edu.vn · HTML / SPA / PDF &amp;amp; crt.sh&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F1F5F9;strokeColor=#475569;strokeWidth=1.5;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="390" y="92" width="220" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="operator_cli" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#475569;margin-bottom:2px;&quot;&gt;Kích hoạt thủ công&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Vận hành &amp;amp; CLI&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;run_crawl · ingest_json · build_synonyms&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F1F5F9;strokeColor=#475569;strokeWidth=1.5;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="686" y="92" width="214" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="web_browser" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Người dùng cuối&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Trình duyệt · Web UI&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;HTML/JS tĩnh phục vụ từ :8080&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.6;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="975" y="92" width="220" height="74" as="geometry" />
+        </mxCell>
+        <mxCell id="tika" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Container · :9998&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;tika (Apache Tika 3.4)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;apache/tika:3.4.0.0 · /rmeta/text&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.6;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="84" y="326" width="215" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="crawler_nlp" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Container · :8000&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;crawler-nlp&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Python 3.12 · FastAPI · Scrapy/Playwright · PyVi&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.6;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="432" y="326" width="250" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="vol_postgres" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Docker volume&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Volume postgres_data&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;/var/lib/postgresql/data + 01-schema.sql&lt;/div&gt;&lt;/div&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.5;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="88" y="502" width="208" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="postgres" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Container · :5432&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;postgres (PostgreSQL 16)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;postgres:16-alpine · 5 bảng trạng thái&lt;/div&gt;&lt;/div&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.5;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="444" y="502" width="226" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="search_service" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Container · :8080&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;search-service&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Java 21 · Spring Boot · Lucene 10.1.0&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.6;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="964" y="326" width="248" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="vol_lucene" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Docker volume&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Volume lucene_data&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;/data/lucene-index · BM25 + TermVectors&lt;/div&gt;&lt;/div&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.5;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="984" y="502" width="208" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="vol_synonyms" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Volume dùng chung&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Volume synonyms_data&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;/shared/synonyms/synonyms.txt&lt;/div&gt;&lt;/div&gt;" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.5;shadow=0;" vertex="1" parent="1">
+          <mxGeometry x="712" y="638" width="220" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="e_crawl_hust" value="HTTPS · Scrapy/Playwright" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#059669;strokeWidth=2;fontColor=#047857;endArrow=block;endFill=1;exitX=0.38;exitY=0;exitDx=0;exitDy=0;entryX=0.62;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="crawler_nlp" target="hust_web">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_op_crawl" value="CLI run_crawl / build_synonyms" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#6D28D9;strokeWidth=1.6;dashed=1;dashPattern=6 4;fontColor=#6D28D9;endArrow=block;endFill=1;exitX=0.2;exitY=1;exitDx=0;exitDy=0;entryX=0.82;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="operator_cli" target="crawler_nlp">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="729" y="206" />
+              <mxPoint x="637" y="206" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_op_reload" value="POST /internal/synonyms/reload · API Key" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#BE123C;strokeWidth=2;fontColor=#BE123C;endArrow=block;endFill=1;exitX=0.8;exitY=1;exitDx=0;exitDy=0;entryX=0.22;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="operator_cli" target="search_service">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="857" y="206" />
+              <mxPoint x="1019" y="206" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_web_search" value="HTTP :8080 · Web UI &amp;amp; /api/*" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#059669;strokeWidth=2;fontColor=#047857;endArrow=block;endFill=1;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.49;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="web_browser" target="search_service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_crawl_tika" value="PUT /rmeta/text :9998" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#475569;strokeWidth=1.6;fontColor=#334155;endArrow=block;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="crawler_nlp" target="tika">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_crawl_pg" value="SQL :5432 · Frontier/Outbox" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#059669;strokeWidth=2;fontColor=#047857;endArrow=block;endFill=1;exitX=0.45;exitY=1;exitDx=0;exitDy=0;entryX=0.45;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="crawler_nlp" target="postgres">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_pg_vol" value="Mount PG data" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#475569;strokeWidth=1.6;fontColor=#334155;endArrow=block;endFill=1;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="postgres" target="vol_postgres">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_batch_sync" value="POST/DELETE /internal/documents/batch · API Key" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#BE123C;strokeWidth=2;fontColor=#BE123C;endArrow=block;endFill=1;exitX=1;exitY=0.28;exitDx=0;exitDy=0;entryX=0;entryY=0.28;entryDx=0;entryDy=0;" edge="1" parent="1" source="crawler_nlp" target="search_service">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_tokenize" value="POST /tokenize (500ms · LRU/fallback)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#059669;strokeWidth=2;fontColor=#047857;endArrow=block;endFill=1;exitX=0;exitY=0.72;exitDx=0;exitDy=0;entryX=1;entryY=0.72;entryDx=0;entryDy=0;" edge="1" parent="1" source="search_service" target="crawler_nlp">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_crawl_syn" value="Ghi nguyên tử synonyms.txt (Gensim)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#6D28D9;strokeWidth=1.6;dashed=1;dashPattern=6 4;fontColor=#6D28D9;endArrow=block;endFill=1;exitX=0.84;exitY=1;exitDx=0;exitDy=0;entryX=0.28;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="crawler_nlp" target="vol_synonyms">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="642" y="448" />
+              <mxPoint x="774" y="448" />
+            </Array>
+            <mxPoint x="0" y="30" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_search_syn" value="Đọc &amp;amp; nạp nóng synonyms.txt" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#475569;strokeWidth=1.6;fontColor=#334155;endArrow=block;endFill=1;exitX=0.16;exitY=1;exitDx=0;exitDy=0;entryX=0.72;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="search_service" target="vol_synonyms">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1004" y="448" />
+              <mxPoint x="870" y="448" />
+            </Array>
+            <mxPoint x="0" y="62" as="offset" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e_search_lucene" value="FSDirectory · Lucene 10" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10.5;fontStyle=1;labelBackgroundColor=#FFFFFF;labelBorderColor=none;spacing=2;strokeColor=#059669;strokeWidth=2;fontColor=#047857;endArrow=block;endFill=1;exitX=0.55;exitY=1;exitDx=0;exitDy=0;entryX=0.56;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="search_service" target="vol_lucene">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="legend_bar" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;font-size:11px;color:#334155;display:flex;align-items:center;gap:14px;&quot;&gt;&lt;b style=&quot;color:#0F172A;&quot;&gt;Chú giải:&lt;/b&gt; &amp;nbsp;&lt;span style=&quot;color:#0891B2;&quot;&gt;&amp;#9632;&lt;/span&gt; Giao diện Web UI &amp;nbsp;&amp;nbsp;&lt;span style=&quot;color:#059669;&quot;&gt;&amp;#9632;&lt;/span&gt; Container dịch vụ &amp;nbsp;&amp;nbsp;&lt;span style=&quot;color:#7C3AED;&quot;&gt;&amp;#9632;&lt;/span&gt; CSDL &amp;amp; Volume bền vững &amp;nbsp;&amp;nbsp;&lt;span style=&quot;color:#475569;&quot;&gt;&amp;#9632;&lt;/span&gt; Tác nhân &amp;amp; nguồn ngoài &amp;nbsp;&amp;nbsp;|&amp;nbsp;&amp;nbsp;&lt;span style=&quot;color:#059669;font-weight:700;&quot;&gt;&amp;#8594;&lt;/span&gt; Luồng chính &amp;nbsp;&amp;nbsp;&lt;span style=&quot;color:#BE123C;font-weight:700;&quot;&gt;&amp;#8594;&lt;/span&gt; Bảo vệ X-Internal-Api-Key &amp;nbsp;&amp;nbsp;&lt;span style=&quot;color:#6D28D9;font-weight:700;&quot;&gt;&amp;#8594;&lt;/span&gt; CLI / Ngoại tuyến (nét đứt)&lt;/div&gt;" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;align=left;verticalAlign=middle;spacingLeft=14;" vertex="1" parent="1">
+          <mxGeometry x="40" y="768" width="1240" height="38" as="geometry" />
+        </mxCell>
+        <mxCell id="card_boot" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;text-align:left;padding:6px 10px;&quot;&gt;&lt;div style=&quot;font-size:12px;font-weight:700;color:#0F172A;margin-bottom:6px;&quot;&gt;&lt;span style=&quot;color:#0891B2;&quot;&gt;&amp;#9679;&lt;/span&gt; Thứ tự khởi động &amp;amp; Cổng dịch vụ&lt;/div&gt;&lt;ul style=&quot;margin:0;padding-left:16px;font-size:10.5px;line-height:1.45;color:#334155;&quot;&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;&lt;b&gt;Bước 1:&lt;/b&gt; postgres (:5432, pg_isready) và tika (:9998, GET /version) khởi động trước.&lt;/li&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;&lt;b&gt;Bước 2:&lt;/b&gt; crawler-nlp (:8000, GET /health) chờ postgres và tika healthy; mặc định tắt lịch tự chạy.&lt;/li&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;&lt;b&gt;Bước 3:&lt;/b&gt; search-service (:8080, GET /api/health) chờ crawler-nlp healthy và phục vụ Web UI tĩnh.&lt;/li&gt;&lt;/ul&gt;&lt;/div&gt;" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="40" y="822" width="400" height="136" as="geometry" />
+        </mxCell>
+        <mxCell id="card_sec" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;text-align:left;padding:6px 10px;&quot;&gt;&lt;div style=&quot;font-size:12px;font-weight:700;color:#0F172A;margin-bottom:6px;&quot;&gt;&lt;span style=&quot;color:#BE123C;&quot;&gt;&amp;#9679;&lt;/span&gt; Xác thực nội bộ &amp;amp; Cơ chế dự phòng&lt;/div&gt;&lt;ul style=&quot;margin:0;padding-left:16px;font-size:10.5px;line-height:1.45;color:#334155;&quot;&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;Mọi lệnh ghi/xóa lô (≤ 100 tài liệu) và nạp nóng từ đồng nghĩa bắt buộc có header &lt;code&gt;X-Internal-Api-Key&lt;/code&gt;.&lt;/li&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;&lt;code&gt;/tokenize&lt;/code&gt; timeout 500 ms kèm LRU 2.000 mục; lỗi tự chuyển tách khoảng trắng tại chỗ (&lt;code&gt;DEGRADED&lt;/code&gt;).&lt;/li&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;Bỏ qua media và tệp &amp;gt; 30 MB; PDF bản scan chuyển sang lập chỉ mục theo tiêu đề và anchor text.&lt;/li&gt;&lt;/ul&gt;&lt;/div&gt;" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="460" y="822" width="400" height="136" as="geometry" />
+        </mxCell>
+        <mxCell id="card_store" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;text-align:left;padding:6px 10px;&quot;&gt;&lt;div style=&quot;font-size:12px;font-weight:700;color:#0F172A;margin-bottom:6px;&quot;&gt;&lt;span style=&quot;color:#059669;&quot;&gt;&amp;#9679;&lt;/span&gt; Lưu trữ bền vững &amp;amp; Phạm vi vận hành&lt;/div&gt;&lt;ul style=&quot;margin:0;padding-left:16px;font-size:10.5px;line-height:1.45;color:#334155;&quot;&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;3 named volume: &lt;code&gt;postgres_data&lt;/code&gt;, &lt;code&gt;lucene_data&lt;/code&gt; và &lt;code&gt;synonyms_data&lt;/code&gt; dùng chung.&lt;/li&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;PostgreSQL dùng 5 bảng làm outbox &lt;code&gt;sync_status&lt;/code&gt; và hàng đợi frontier cho 4 worker song song.&lt;/li&gt;&lt;li style=&quot;margin-bottom:4px;&quot;&gt;Bộ đánh giá IR tại &lt;code&gt;evaluation/&lt;/code&gt; (run_eval.py) chạy ngoại tuyến bên ngoài Docker Compose.&lt;/li&gt;&lt;/ul&gt;&lt;/div&gt;" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="880" y="822" width="400" height="136" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page-flows" name="2. Khởi động &amp; 3 luồng">
+    <mxGraphModel dx="1420" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1360" pageHeight="760" background="#FFFFFF" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="p2_title" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;text-align:left;&quot;&gt;&lt;div style=&quot;font-size:18px;font-weight:700;color:#0F172A;&quot;&gt;Trình tự khởi động Docker Compose &amp;amp; Ba luồng vận hành thực tế&lt;/div&gt;&lt;div style=&quot;font-size:11.5px;color:#475569;margin-top:3px;&quot;&gt;Chi tiết phụ thuộc depends_on: service_healthy và hành trình dữ liệu qua các container&lt;/div&gt;&lt;/div&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacing=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="16" width="1240" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="b_boot" value="Trình tự khởi động cụm Docker Compose (depends_on: service_healthy)" style="rounded=1;arcSize=4;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;spacingLeft=12;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=11.5;fontStyle=1;fontColor=#1E293B;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="82" width="1240" height="128" as="geometry" />
+        </mxCell>
+        <mxCell id="boot_1" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Nhịp 1 · Hạ tầng nền&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;postgres (:5432) &amp;amp; tika (:9998)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;pg_isready (5s) · GET /version (10s)&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="64" y="120" width="340" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="boot_2" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Nhịp 2 · Thu thập &amp;amp; NLP&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;crawler-nlp (:8000)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Chờ postgres + tika healthy · GET /health&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="490" y="120" width="340" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="boot_3" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Nhịp 3 · Tìm kiếm &amp;amp; Web UI&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;search-service (:8080)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Chờ crawler-nlp healthy · GET /api/health&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="916" y="120" width="340" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="eb_12" value="healthy" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#475569;strokeWidth=1.6;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#475569;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="boot_1" target="boot_2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="eb_23" value="healthy" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#475569;strokeWidth=1.6;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#475569;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="boot_2" target="boot_3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="b_f1" value="Luồng 1 · Thu thập, trích xuất &amp;amp; đồng bộ chỉ mục (run_crawl / APScheduler)" style="rounded=1;arcSize=4;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;spacingLeft=12;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=11.5;fontStyle=1;fontColor=#1E293B;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="230" width="1240" height="146" as="geometry" />
+        </mxCell>
+        <mxCell id="f1_1" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Bước 01&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Khám phá &amp;amp; Sitemap&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;crt.sh + robots/sitemap → crawl_frontier&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="60" y="272" width="180" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="f1_2" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Bước 02&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Thuê lô song song&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;4 worker × 400 URL/đợt (delay 1.0s)&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="264" y="272" width="180" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef1_1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#047857;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f1_1" target="f1_2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f1_3" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Bước 03&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Scrapy / Playwright&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;HTML tĩnh hoặc Chromium cho SPA (&amp;lt;200 ký tự)&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="468" y="272" width="180" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef1_2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#047857;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f1_2" target="f1_3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f1_4" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Bước 04&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Apache Tika :9998&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;PUT /rmeta/text (≤30MB · 6 luồng · PDF scan fallback)&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="672" y="272" width="180" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef1_3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#047857;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f1_3" target="f1_4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f1_5" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Bước 05&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;PyVi &amp;amp; PG Outbox&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Tách từ tại chỗ · lưu PENDING_UPSERT/DELETE&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="876" y="272" width="180" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef1_4" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#047857;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f1_4" target="f1_5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f1_6" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#047857;margin-bottom:2px;&quot;&gt;Bước 06&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Đồng bộ Lucene&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Batch ≤100 · X-Internal-Api-Key → SYNCED&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="1080" y="272" width="180" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef1_5" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#059669;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#047857;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f1_5" target="f1_6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="b_f2" value="Luồng 2 · Xử lý truy vấn &amp;amp; xếp hạng tìm kiếm (GET /api/search :8080)" style="rounded=1;arcSize=4;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;spacingLeft=12;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=11.5;fontStyle=1;fontColor=#1E293B;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="396" width="1240" height="146" as="geometry" />
+        </mxCell>
+        <mxCell id="f2_1" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Bước 01&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Trình duyệt Web UI&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;GET /api/search + bộ lọc subdomain/docType/ngày&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="60" y="438" width="220" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="f2_2" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Bước 02&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;POST /tokenize&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Timeout 500ms · LRU 2.000 mục · fallback khoảng trắng&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="304" y="438" width="220" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef2_1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#0891B2;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#0E7490;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f2_1" target="f2_2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f2_3" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Bước 03&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;SynonymGraphFilter&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Mở rộng đồng nghĩa lúc truy vấn (trọng số ×0.5)&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="548" y="438" width="220" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef2_2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#0891B2;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#0E7490;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f2_2" target="f2_3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f2_4" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Bước 04&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;BM25 3 phần (Lucene)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;title ×3.0/1.2 · intro ×1.8/0.7 · content ×1.0/0.4&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="792" y="438" width="220" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef2_3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#0891B2;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#0E7490;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f2_3" target="f2_4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f2_5" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#0E7490;margin-bottom:2px;&quot;&gt;Bước 05&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;PRF vòng 2 (tùy chọn)&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;TermVectors Top-K · lọc df/N&amp;gt;0.5 · beta=0.35&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFEFF;strokeColor=#0891B2;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="1036" y="438" width="220" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef2_4" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#0891B2;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#0E7490;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f2_4" target="f2_5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="b_f3" value="Luồng 3 · Huấn luyện &amp;amp; nạp nóng từ điển đồng nghĩa (không cần re-index)" style="rounded=1;arcSize=4;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;strokeWidth=1.2;align=left;verticalAlign=top;spacingLeft=12;spacingTop=8;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=11.5;fontStyle=1;fontColor=#1E293B;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="562" width="1240" height="146" as="geometry" />
+        </mxCell>
+        <mxCell id="f3_1" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Bước 01&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Đọc corpus PostgreSQL&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Lấy cột content_segmented từ crawled_documents&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="60" y="604" width="276" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="f3_2" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Bước 02&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Gensim + Quy tắc HUST&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Word2Vec/FastText (≥0.72) gộp hust_synonyms.txt&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="368" y="604" width="276" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef3_1" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#7C3AED;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#6D28D9;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f3_1" target="f3_2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f3_3" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Bước 03&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Ghi nguyên tử volume&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;Kiểm cú pháp Solr · ghi .tmp → synonyms.txt&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="676" y="604" width="276" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef3_2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#7C3AED;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#6D28D9;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f3_2" target="f3_3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="f3_4" value="&lt;div style=&quot;font-family:IBM Plex Sans,Segoe UI,Arial,sans-serif;line-height:1.35;&quot;&gt;&lt;div style=&quot;font-size:10px;font-weight:600;color:#6D28D9;margin-bottom:2px;&quot;&gt;Bước 04&lt;/div&gt;&lt;div style=&quot;font-size:13px;font-weight:700;color:#0F172A;&quot;&gt;Nạp nóng trong RAM&lt;/div&gt;&lt;div style=&quot;font-size:10.5px;color:#475569;margin-top:2px;&quot;&gt;POST /internal/synonyms/reload · AtomicReference&lt;/div&gt;&lt;/div&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#F5F3FF;strokeColor=#7C3AED;strokeWidth=1.4;" vertex="1" parent="1">
+          <mxGeometry x="984" y="604" width="276" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="ef3_3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#7C3AED;strokeWidth=1.8;endArrow=block;endFill=1;fontFamily=IBM Plex Sans,Segoe UI,Arial,sans-serif;fontSize=10;fontColor=#6D28D9;labelBackgroundColor=#FFFFFF;" edge="1" parent="1" source="f3_3" target="f3_4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
