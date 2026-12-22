@@ -1044,3 +1044,27 @@ def test_sync_all_pending_noop_and_edge_validations(
         )
     assert unauth_stats == {"deleted": 0, "failed": 1, "batches": 1}
     assert _fetch_doc_row(fake_db, doc_id)["sync_status"] == "PENDING_DELETE"  # type: ignore[index]
+
+
+@pytest.mark.parametrize("status_code", [301, 404, 429, 500])
+def test_upsert_crawled_document_skips_non_2xx_status(
+    fake_db: FakePostgresConnection,
+    status_code: int,
+) -> None:
+    url = f"https://hust.edu.vn/vi/news/status-{status_code}.html"
+    doc_id = compute_doc_id(url)
+
+    result = upsert_crawled_document(
+        doc_id=doc_id,
+        canonical_url=url,
+        subdomain="hust.edu.vn",
+        doc_type="html",
+        title_raw=f"HTTP {status_code}",
+        content_raw="Nội dung lỗi HTTP không được lưu.",
+        content_hash="f" * 64,
+        http_status=status_code,
+        conn=fake_db,
+    )
+
+    assert result == "SKIPPED_NON_2XX"
+    assert _fetch_doc_row(fake_db, doc_id) is None

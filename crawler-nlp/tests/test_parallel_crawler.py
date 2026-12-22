@@ -595,7 +595,7 @@ def test_parallel_workers_run_concurrently_with_subdomain_isolation() -> None:
         ("ts.hust.edu.vn", "ts.hust.edu.vn"),
     }
     for _, subs, max_pages, out_dir in worker_batches:
-        assert max_pages == len(subs) * 2
+        assert max_pages == len(subs)
         assert not out_dir.exists()
 
     assert all(entry["status"] == "DONE" for entry in frontier.items.values())
@@ -1350,3 +1350,233 @@ def test_settings_scale_attrs_conn_factory_and_borrowed_tika_client(tmp_path: Pa
         assert not borrowed_http.is_closed
     finally:
         borrowed_http.close()
+
+
+def test_worker_settings_max_depth_zero_and_exact_batch_cap() -> None:
+    base = CrawlerSettings(max_depth=3, max_pages=50)
+    batch = [
+        "https://hust.edu.vn/a",
+        "https://hust.edu.vn/b",
+        "https://hust.edu.vn/c",
+    ]
+    worker = parallel_crawler._build_worker_settings(
+        base,
+        batch_urls=batch,
+        max_pages_per_worker=None,
+        pages_crawled_so_far=0,
+    )
+    assert worker.max_depth == 0
+    assert worker.max_pages == 3
+    assert worker.seed_urls == tuple(batch)
+
+    # When remaining global budget < len(batch_urls), clamp to remaining budget.
+    clamped = parallel_crawler._build_worker_settings(
+        base,
+        batch_urls=batch,
+        max_pages_per_worker=None,
+        pages_crawled_so_far=48,
+    )
+    assert clamped.max_depth == 0
+    assert clamped.max_pages == 2
+
+
+def test_redirect_origin_url_matches_leased_doc_id_and_marks_done() -> None:
+    fake_db = ThreadSafeCheckingFakePostgresConnection()
+    origin_url = "https://hust.edu.vn/old-path"
+    target_url = "https://hust.edu.vn/new-path"
+    origin_canon = canonicalize_url(origin_url)
+    origin_id = compute_doc_id(origin_canon)
+    target_canon = canonicalize_url(target_url)
+    frontier = InMemoryFrontier([origin_url])
+
+    class _RedirectedPage(CrawledPagePayload):
+        origin_url: str = ""
+
+        def __init__(self, *, origin_url: str, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            object.__setattr__(self, "origin_url", origin_url)
+
+    def collect_runner(
+        worker_settings: CrawlerSettings,
+        *,
+        seeds: Sequence[str],
+        **_: Any,
+    ) -> tuple[list[Any], int]:
+        assert worker_settings.max_depth == 0
+        assert worker_settings.max_pages == len(seeds)
+        page = _RedirectedPage(
+            origin_url=origin_url,
+            doc_id=compute_doc_id(target_canon),
+            canonical_url=target_canon,
+            subdomain=extract_subdomain(target_canon),
+            doc_type="html",
+            title_raw="Trang đã redirect",
+            content_raw="Nội dung sau chuyển hướng 301 từ URL cũ sang URL mới.",
+            content_hash=hashlib.sha256(b"redirected").hexdigest(),
+            http_status=200,
+            crawled_at=datetime(2026, 12, 9, 2, 0, tzinfo=timezone.utc),
+            sapo="Tóm tắt trang redirect.",
+        )
+        return [page], 1
+
+    summary = run_parallel_crawl(
+        CrawlerSettings(max_pages=10, max_depth=3),
+        workers=1,
+        waves=1,
+        wave_size=2,
+        sync=False,
+        conn=fake_db,
+        spider_runner=collect_runner,
+        lease_fn=frontier.lease_batch,
+        mark_done_fn=frontier.mark_done,
+        mark_failed_fn=frontier.mark_failed,
+        mark_skipped_fn=frontier.mark_skipped,
+        reclaim_fn=frontier.reclaim_expired,
+        release_fn=frontier.release_leases,
+        seed_urls_fn=frontier.seed,
+    )
+
+    assert summary.status == "COMPLETED"
+    assert summary.html_upserted == 1
+    assert summary.errors_count == 0
+    assert frontier.items[origin_id]["status"] == "DONE"
+    assert frontier.items[origin_id]["last_error"] is None
+
+
+def test_discovered_attachment_marked_done_and_outlinks_seeded_with_skip_already_crawled(
+    tmp_path: Path,
+) -> None:
+    fake_db = ThreadSafeCheckingFakePostgresConnection()
+    html_url = "https://hust.edu.vn/vi/news/has-pdf"
+    pdf_url = "https://sme.hust.edu.vn/files/discovered.pdf"
+    outlink_url = "https://soict.hust.edu.vn/vi/news/next"
+    non_2xx_url = "https://hust.edu.vn/vi/news/bad-429"
+    pdf_id = compute_doc_id(canonicalize_url(pdf_url))
+    non_2xx_id = compute_doc_id(canonicalize_url(non_2xx_url))
+
+    frontier = InMemoryFrontier([html_url, non_2xx_url])
+    # Pre-seed discovered PDF on another subdomain as PENDING (not leased in wave 1).
+    frontier.seed([pdf_url], discovery_source="outlink")
+
+    seed_kwargs_seen: list[dict[str, Any]] = []
+
+    def recording_seed(
+        urls: Sequence[str],
+        *,
+        discovery_source: str = "seed",
+        skip_already_crawled: bool = False,
+    ) -> int:
+        seed_kwargs_seen.append(
+            {
+                "urls": list(urls),
+                "discovery_source": discovery_source,
+                "skip_already_crawled": skip_already_crawled,
+            }
+        )
+        return frontier.seed(urls, discovery_source=discovery_source)
+
+    spool_file = tmp_path / "discovered.pdf"
+    spool_file.write_bytes(b"%PDF-1.4 discovered")
+
+    def fake_stream_runner(
+        worker_settings: CrawlerSettings,
+        *,
+        output_dir: Path,
+        seeds: Sequence[str],
+        **_: Any,
+    ) -> SpiderStreamResult:
+        assert worker_settings.max_depth == 0
+        assert worker_settings.max_pages == len(seeds)
+        entries: list[dict[str, Any]] = []
+        canon_seeds = {canonicalize_url(s) for s in seeds}
+        if canonicalize_url(html_url) in canon_seeds:
+            entries.append(
+                serialize_crawl_item(
+                    _make_html_page(
+                        html_url,
+                        title="Trang chứa PDF",
+                        content="Trang HTML phát hiện đính kèm PDF bên trong.",
+                        outlinks=[
+                            DocumentLinkPayload(
+                                target_url=canonicalize_url(outlink_url),
+                                target_doc_id=compute_doc_id(canonicalize_url(outlink_url)),
+                                anchor_text="Trang tiếp theo",
+                            )
+                        ],
+                    )
+                )
+            )
+            entries.append(
+                {
+                    "kind": "attachment_spool",
+                    "doc_id": pdf_id,
+                    "canonical_url": canonicalize_url(pdf_url),
+                    "subdomain": "sme.hust.edu.vn",
+                    "doc_type": "pdf",
+                    "filename": "discovered.pdf",
+                    "anchor_text": "Tài liệu PDF",
+                    "spool_path": str(spool_file),
+                    "http_status": 200,
+                }
+            )
+        if canonicalize_url(non_2xx_url) in canon_seeds:
+            bad_page = _make_html_page(
+                non_2xx_url,
+                title="Rate limited",
+                content="429 Too Many Requests",
+            )
+            bad_dict = serialize_crawl_item(bad_page)
+            bad_dict["http_status"] = 429
+            entries.append(bad_dict)
+        return _write_stream_result(output_dir, entries, pages_crawled=len(seeds))
+
+    tika_http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json=[
+                    {
+                        "dc:title": "Tài liệu PDF",
+                        "X-TIKA:content": "Nội dung PDF được trích xuất tự động.",
+                        "xmpTPg:NPages": "1",
+                    }
+                ],
+            )
+        )
+    )
+    tika_client = TikaClient(base_url="http://tika:9998", client=tika_http)
+    try:
+        summary = run_parallel_crawl(
+            CrawlerSettings(max_pages=20),
+            workers=1,
+            waves=1,
+            wave_size=2,
+            sync=False,
+            conn=fake_db,
+            tika_client=tika_client,
+            spider_stream_runner=fake_stream_runner,
+            lease_fn=frontier.lease_batch,
+            mark_done_fn=frontier.mark_done,
+            mark_failed_fn=frontier.mark_failed,
+            mark_skipped_fn=frontier.mark_skipped,
+            reclaim_fn=frontier.reclaim_expired,
+            release_fn=frontier.release_leases,
+            seed_urls_fn=recording_seed,
+        )
+    finally:
+        tika_http.close()
+
+    assert summary.status == "COMPLETED"
+    assert summary.html_upserted == 1
+    assert summary.attachment_upserted == 1
+    assert summary.errors_count == 1
+    # Discovered PDF (not leased) must be marked DONE without worker_id filter.
+    assert frontier.items[pdf_id]["status"] == "DONE"
+    assert any(doc_ids == [pdf_id] and wid is None for doc_ids, wid in frontier.mark_done_calls)
+    # Non-2xx page must NOT be marked DONE and must NOT be stored in crawled_documents.
+    assert frontier.items[non_2xx_id]["status"] == "FAILED"
+    assert _fetch_doc(fake_db, non_2xx_id) is None
+    # seed_urls_fn must be called with skip_already_crawled=True.
+    assert len(seed_kwargs_seen) == 1
+    assert seed_kwargs_seen[0]["discovery_source"] == "outlink"
+    assert seed_kwargs_seen[0]["skip_already_crawled"] is True

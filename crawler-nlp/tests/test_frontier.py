@@ -1169,3 +1169,46 @@ def test_harvested_url_duck_typing_connect_db_patch_and_validations(
     with pytest.raises(ValueError):
         seed_frontier_from_document_links(limit=-1)
 
+
+def test_seed_frontier_urls_outlink_skips_crawled_and_terminal_frontier(
+    fake_db: FakePostgresConnection,
+) -> None:
+    synced_pdf = "https://hust.edu.vn/files/synced.pdf"
+    pending_upsert_pdf = "https://hust.edu.vn/files/pending-upsert.pdf"
+    done_url = "https://hust.edu.vn/vi/already-done"
+    skipped_url = "https://hust.edu.vn/vi/already-skipped"
+    failed_doc_url = "https://hust.edu.vn/vi/failed-doc"
+    fresh_url = "https://soict.hust.edu.vn/vi/fresh-outlink"
+
+    _insert_crawled_doc(fake_db, synced_pdf, sync_status="SYNCED", doc_type="pdf")
+    _insert_crawled_doc(fake_db, pending_upsert_pdf, sync_status="PENDING_UPSERT", doc_type="pdf")
+    _insert_crawled_doc(fake_db, failed_doc_url, sync_status="FAILED", doc_type="html")
+
+    seed_frontier_urls([done_url, skipped_url], discovery_source="seed", conn=fake_db)
+    mark_frontier_done([compute_doc_id(done_url)], conn=fake_db)
+    mark_frontier_skipped([compute_doc_id(skipped_url)], reason="trap", conn=fake_db)
+    fake_db.commit()
+
+    # discovery_source='outlink' automatically skips SYNCED/PENDING_UPSERT in crawled_documents
+    # and DONE/SKIPPED rows in crawl_frontier without explicitly passing skip_already_crawled.
+    inserted = seed_frontier_urls(
+        [synced_pdf, pending_upsert_pdf, done_url, skipped_url, failed_doc_url, fresh_url],
+        discovery_source="outlink",
+        conn=fake_db,
+    )
+    fake_db.commit()
+
+    assert inserted == 2
+    assert _fetch_frontier_row(fake_db, compute_doc_id(synced_pdf)) is None
+    assert _fetch_frontier_row(fake_db, compute_doc_id(pending_upsert_pdf)) is None
+    assert _fetch_frontier_row(fake_db, compute_doc_id(done_url))["status"] == "DONE"
+    assert _fetch_frontier_row(fake_db, compute_doc_id(skipped_url))["status"] == "SKIPPED"
+    assert _fetch_frontier_row(fake_db, compute_doc_id(failed_doc_url))["status"] == "PENDING"
+    assert _fetch_frontier_row(fake_db, compute_doc_id(fresh_url))["status"] == "PENDING"
+
+    # Explicit discovery_source='seed' preserves default behavior (does not auto-skip crawled_documents).
+    seed_inserted = seed_frontier_urls([synced_pdf], discovery_source="seed", conn=fake_db)
+    fake_db.commit()
+    assert seed_inserted == 1
+    assert _fetch_frontier_row(fake_db, compute_doc_id(synced_pdf))["status"] == "PENDING"
+
