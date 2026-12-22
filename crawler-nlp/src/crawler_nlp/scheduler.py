@@ -212,6 +212,9 @@ def _process_status_event(
             )
         return (0, 0, 1, 1)
 
+    if item.event_type == "skipped":
+        return (0, 0, 0, 0)
+
     raise ValueError(f"Unsupported CrawlStatusEvent event_type: {item.event_type!r}")
 
 

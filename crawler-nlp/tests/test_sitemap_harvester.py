@@ -898,3 +898,85 @@ def test_mark_subdomains_has_sitemap_updates_and_deduplicates() -> None:
     assert params == (["sme.hust.edu.vn", "soict.hust.edu.vn"],)
 
 
+def test_harvest_sitemaps_shared_ip_rate_limit_and_429_circuit_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Two distinct hosts resolving to the SAME IP must serialize through 1 semaphore
+    in_flight = 0
+    max_in_flight = 0
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr(sitemap_harvester.asyncio, "sleep", fake_sleep)
+
+    async def shared_ip_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0)
+            url = str(request.url)
+            if url.endswith("/robots.txt"):
+                host = request.url.host
+                return httpx.Response(200, text=f"Sitemap: https://{host}/sitemap.xml\n")
+            if url.endswith("/sitemap.xml"):
+                host = request.url.host
+                return httpx.Response(200, content=_make_urlset([(f"https://{host}/page", None)]))
+            return httpx.Response(404)
+        finally:
+            in_flight -= 1
+
+    async def _run_shared_ip() -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(shared_ip_handler)) as client:
+            return await harvest_sitemaps_async(
+                ["https://hust.edu.vn", "https://sme.hust.edu.vn"],
+                concurrency=8,
+                per_host_concurrency=1,
+                per_ip_delay_seconds=1.5,
+                resolve_ip_fn=lambda _h: "202.191.59.134",
+                client=client,
+            )
+
+    urls, summary = asyncio.run(_run_shared_ip())
+    assert max_in_flight == 1
+    assert summary.errors == []
+    assert {u.subdomain for u in urls} == {"hust.edu.vn", "sme.hust.edu.vn"}
+    assert any(s > 0 for s in sleep_calls)
+
+    # 2. Circuit breaker stops fetching remaining child sitemaps after max_consecutive_429
+    requested: list[str] = []
+
+    def breaker_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested.append(url)
+        if url == "https://sme.hust.edu.vn/robots.txt":
+            return httpx.Response(
+                200,
+                text="\n".join(
+                    f"Sitemap: https://sme.hust.edu.vn/s{i}.xml" for i in range(1, 6)
+                ),
+            )
+        return httpx.Response(429, headers={"Retry-After": "1"})
+
+    async def _run_breaker() -> SitemapHarvestSummary:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(breaker_handler)) as client:
+            _, res = await harvest_sitemaps_async(
+                ["https://sme.hust.edu.vn"],
+                per_host_concurrency=1,
+                per_ip_delay_seconds=0.0,
+                max_retries=1,
+                max_consecutive_429=2,
+                resolve_ip_fn=lambda _h: "202.191.59.134",
+                client=client,
+            )
+            return res
+
+    breaker_summary = asyncio.run(_run_breaker())
+    child_requests = [u for u in requested if u.endswith(".xml")]
+    # Each child retries once (2 HTTP hits), circuit opens after 2 consecutive failed children (4 hits total)
+    assert len(child_requests) == 4
+    assert len(breaker_summary.errors) >= 2
+
+

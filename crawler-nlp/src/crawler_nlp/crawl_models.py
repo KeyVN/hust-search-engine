@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, TypeAlias
 
-CrawlEventType: TypeAlias = Literal["not_modified", "gone", "transient_failure"]
+CrawlEventType: TypeAlias = Literal["not_modified", "gone", "transient_failure", "skipped"]
 VALID_CRAWL_EVENT_TYPES: frozenset[str] = frozenset(
-    {"not_modified", "gone", "transient_failure"}
+    {"not_modified", "gone", "transient_failure", "skipped"}
 )
 
 
@@ -181,6 +181,7 @@ class CrawlStatusEvent:
     last_modified: str | None = None
     event_type: CrawlEventType = "transient_failure"
     origin_url: str | None = None
+    skip_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.event_type not in VALID_CRAWL_EVENT_TYPES:
@@ -249,6 +250,7 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
             "last_modified": item.last_modified,
             "event_type": item.event_type,
             "origin_url": item.origin_url,
+            "skip_reason": item.skip_reason,
         }
     raise TypeError(f"Unsupported crawl item type: {type(item)!r}")
 
@@ -310,5 +312,6 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             last_modified=data.get("last_modified"),
             event_type=data["event_type"],
             origin_url=data.get("origin_url"),
+            skip_reason=data.get("skip_reason"),
         )
     raise ValueError(f"Unknown serialized crawl item kind: {kind!r}")

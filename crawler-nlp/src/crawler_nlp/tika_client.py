@@ -125,6 +125,17 @@ _ADMIN_HEADER_PREFIX_RE = re.compile(
     r"^(?:số\s*[:/]|hà\s+nội\s*,?\s*ngày|ha\s+noi\s*,?\s*ngay|ngày\s+\d+\s+tháng\s+\d+\s+năm\s+\d+)",
     re.IGNORECASE,
 )
+_ADMIN_TITLE_LABELS: frozenset[str] = frozenset(
+    {
+        "thông báo",
+        "quyết định",
+        "kế hoạch",
+        "hướng dẫn",
+        "quy chế",
+        "quy định",
+        "công văn",
+    }
+)
 _GENERIC_TITLE_VALUES: frozenset[str] = frozenset(
     {"untitled", "document", "microsoft word", "new document", "none", "null"}
 )
@@ -171,14 +182,24 @@ def _is_admin_boilerplate_line(line: str) -> bool:
 def _extract_title_from_tika_text(content_text: str | None) -> str | None:
     if not content_text or not isinstance(content_text, str):
         return None
+    meaningful_lines: list[str] = []
     for raw_line in content_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = normalize_inline_text(raw_line)
         if len(line) < 6:
             continue
         if _is_admin_boilerplate_line(line):
             continue
-        return line[:200]
-    return None
+        meaningful_lines.append(line)
+        if len(meaningful_lines) >= 2:
+            break
+    if not meaningful_lines:
+        return None
+    first = meaningful_lines[0]
+    first_key = first.strip(" .!?:;…-–—").casefold()
+    if first_key in _ADMIN_TITLE_LABELS and len(meaningful_lines) >= 2:
+        label = first.rstrip(" .!?:;…-–—")
+        return f"{label}: {meaningful_lines[1]}"[:200]
+    return first[:200]
 
 
 def resolve_attachment_title(

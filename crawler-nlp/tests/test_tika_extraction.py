@@ -603,3 +603,41 @@ def test_resolve_attachment_title_generic_anchor_uses_metadata_or_heading() -> N
             anchor_text="Chi tiết bảng quy đổi xem TẠI ĐÂY",
         )
         assert doc.title_raw == "Thông báo phân vị từ PDF Info"
+
+
+def test_resolve_attachment_title_joins_standalone_admin_label_with_next_line() -> None:
+    pdf_url = "https://hust.edu.vn/uploads/sys/su-kien-noi-bat/2026_07/co-dau.pdf"
+
+    notice_text = (
+        "BỘ GIÁO DỤC VÀ ĐÀO TẠO\n"
+        "ĐẠI HỌC BÁCH KHOA HÀ NỘI\n"
+        "CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM\n"
+        "Độc lập - Tự do - Hạnh phúc\n"
+        "Số: /TB-ĐHBK\n"
+        "Hà Nội, ngày tháng năm 2026\n"
+        "THÔNG BÁO\n"
+        "BẢNG PHÂN VỊ TƯƠNG ĐƯƠNG GIỮA ĐIỂM THI TSA VÀ ĐIỂM THI THPT\n"
+        "Thực hiện hướng dẫn của Bộ Giáo dục và Đào tạo...\n"
+    )
+    assert (
+        resolve_attachment_title(None, "xem tại đây", pdf_url, content_text=notice_text)
+        == "THÔNG BÁO: BẢNG PHÂN VỊ TƯƠNG ĐƯƠNG GIỮA ĐIỂM THI TSA VÀ ĐIỂM THI THPT"
+    )
+
+    decision_text = "ĐẠI HỌC BÁCH KHOA HÀ NỘI\nQUYẾT ĐỊNH:\nVề việc ban hành quy chế học bổng 2026\n"
+    assert (
+        resolve_attachment_title(None, "tải về", pdf_url, content_text=decision_text)
+        == "QUYẾT ĐỊNH: Về việc ban hành quy chế học bổng 2026"
+    )
+
+    plan_text = "KẾ HOẠCH\nTổ chức kỳ thi Đánh giá tư duy đợt 1 năm 2026\n"
+    assert (
+        resolve_attachment_title(None, "", pdf_url, content_text=plan_text)
+        == "KẾ HOẠCH: Tổ chức kỳ thi Đánh giá tư duy đợt 1 năm 2026"
+    )
+
+    label_only_text = "HƯỚNG DẪN\n"
+    assert (
+        resolve_attachment_title(None, "", pdf_url, content_text=label_only_text)
+        == "HƯỚNG DẪN"
+    )

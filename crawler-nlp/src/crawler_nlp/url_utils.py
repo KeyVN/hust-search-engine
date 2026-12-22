@@ -643,6 +643,76 @@ def is_ssl_certificate_error(exc: Any) -> bool:
     return False
 
 
+_TECHNICAL_SUBDOMAIN_TOKENS: frozenset[str] = frozenset(
+    {
+        "api",
+        "mail",
+        "webmail",
+        "sso",
+        "auth",
+        "login",
+        "vpn",
+        "ftp",
+        "cpanel",
+        "dns",
+        "smtp",
+        "pop",
+        "pop3",
+        "imap",
+        "gitlab",
+        "jenkins",
+        "monitor",
+        "grafana",
+        "prometheus",
+        "kibana",
+        "staging",
+        "dev",
+        "test",
+        "demo",
+        "cdn",
+        "static",
+        "proxy",
+        "gateway",
+        "autodiscover",
+        "mta",
+        "mx",
+        "crl",
+        "uat",
+        "status",
+    }
+)
+_TECHNICAL_SUBDOMAIN_LABEL_RE = re.compile(r"^(?:ns|mx|pop|smtp)\d+$")
+_TECHNICAL_SUBDOMAIN_EXACT_LABELS: frozenset[str] = frozenset({"credentials-manager"})
+
+
+def is_technical_subdomain(hostname: str) -> bool:
+    """Return True when a *.hust.edu.vn hostname carries technical/non-content labels.
+
+    Matches strictly by dot-separated label or hyphen-separated token so valid
+    institutional names containing substrings (e.g. 'contest', 'demographics')
+    are never mistakenly excluded. Does not block 'cms'.
+    """
+    if not hostname or not isinstance(hostname, str):
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if not host.endswith(".hust.edu.vn"):
+        return False
+    prefix = host[: -len(".hust.edu.vn")]
+    if not prefix:
+        return False
+    for label in prefix.split("."):
+        if not label:
+            continue
+        if label in _TECHNICAL_SUBDOMAIN_EXACT_LABELS or _TECHNICAL_SUBDOMAIN_LABEL_RE.fullmatch(label):
+            return True
+        if label in _TECHNICAL_SUBDOMAIN_TOKENS:
+            return True
+        for token in label.split("-"):
+            if token in _TECHNICAL_SUBDOMAIN_TOKENS or _TECHNICAL_SUBDOMAIN_LABEL_RE.fullmatch(token):
+                return True
+    return False
+
+
 def is_crawler_trap(url: str) -> bool:
     """Return True if URL matches known infinite crawler trap patterns.
 
@@ -660,6 +730,9 @@ def is_crawler_trap(url: str) -> bool:
         return False
 
     if len(cleaned) > _TRAP_MAX_URL_LENGTH:
+        return True
+
+    if is_technical_subdomain(hostname):
         return True
 
     if _is_trap_path_and_query(parts.path, parts.query):

@@ -23,6 +23,7 @@ from crawler_nlp.url_utils import (
     extract_subdomain,
     is_allowed_hust_url,
     is_ssl_certificate_error,
+    is_technical_subdomain,
 )
 
 logger = logging.getLogger(__name__)
@@ -211,7 +212,7 @@ def _parse_crtsh_payload(payload: Any) -> set[str]:
                 candidate = _normalize_hostname(line)
                 if candidate.startswith("*."):
                     candidate = candidate[2:]
-                if is_valid_hust_subdomain(candidate):
+                if is_valid_hust_subdomain(candidate) and not is_technical_subdomain(candidate):
                     subdomains.add(candidate)
     return subdomains
 
@@ -233,7 +234,7 @@ def _parse_certspotter_payload(payload: Any) -> set[str]:
             candidate = _normalize_hostname(raw_name)
             if candidate.startswith("*."):
                 candidate = candidate[2:]
-            if is_valid_hust_subdomain(candidate):
+            if is_valid_hust_subdomain(candidate) and not is_technical_subdomain(candidate):
                 subdomains.add(candidate)
     return subdomains
 
@@ -959,7 +960,7 @@ def _merge_candidates(
 ) -> None:
     for raw in candidates:
         host = _extract_candidate_hostname(raw)
-        if not host or not is_valid_hust_subdomain(host):
+        if not host or not is_valid_hust_subdomain(host) or is_technical_subdomain(host):
             continue
         tags = source_map[host]
         if source_name not in tags:

@@ -376,10 +376,10 @@ def test_fetch_crtsh_subdomains_sync_and_async_parse_multiline_and_wildcards() -
         "oisp.hust.edu.vn",
         "soict.hust.edu.vn",
         "lms.hust.edu.vn",
-        "mail.hust.edu.vn",
     }
     assert sync_result == expected
     assert async_result == expected
+    assert "mail.hust.edu.vn" not in sync_result
     assert seen_urls == [CRTSH_QUERY_URL, CRTSH_QUERY_URL]
 
 
@@ -969,3 +969,40 @@ def test_discover_subdomains_monkeypatched_crtsh_no_persist_and_cli(
     captured = capsys.readouterr()
     assert exit_code == 0
     assert "Discovered 2 subdomains (2 alive)." in captured.out
+
+
+def test_discover_subdomains_filters_technical_prefixes_but_keeps_cms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        sd,
+        "fetch_crtsh_subdomains",
+        lambda timeout_seconds=15.0, client=None: {
+            "api.giving.hust.edu.vn",
+            "api-uat.giving.hust.edu.vn",
+            "sso.giving.hust.edu.vn",
+            "login.icech.hust.edu.vn",
+            "hust-dev.hust.edu.vn",
+            "cms.tsdtlt.hust.edu.vn",
+            "contest.hust.edu.vn",
+        },
+    )
+    monkeypatch.setattr(sd, "load_db_subdomains", lambda dsn=None, conn=None: set())
+
+    results = discover_subdomains(
+        include_crtsh=True,
+        include_db=False,
+        include_known=False,
+        extra_subdomains=["mail.hust.edu.vn", "bkoffice-api.hust.edu.vn", "soict.hust.edu.vn"],
+        persist=False,
+        dns_resolver=lambda h: ["202.191.56.77"],
+        http_client_factory=lambda **kw: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok")),
+            **kw,
+        ),
+    )
+    assert {r.subdomain for r in results} == {
+        "cms.tsdtlt.hust.edu.vn",
+        "contest.hust.edu.vn",
+        "soict.hust.edu.vn",
+    }

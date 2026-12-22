@@ -208,7 +208,7 @@ def _build_worker_settings(
     max_pages_per_worker: int | None,
     pages_crawled_so_far: int,
 ) -> CrawlerSettings:
-    default_cap = max(len(batch_urls), 1)
+    default_cap = max(len(batch_urls) * 4, 1)
     if max_pages_per_worker is not None:
         worker_max_pages = max(1, int(max_pages_per_worker))
     elif base_settings.max_pages > 0:
@@ -435,6 +435,7 @@ class _WaveTracking:
     done_ids: dict[str, list[str]] = field(default_factory=dict)
     discovered_done_ids: list[str] = field(default_factory=list)
     failed_reasons: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    skipped_reasons: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     resolved_ids: dict[str, set[str]] = field(default_factory=dict)
     pending_attachments: list[Any] = field(default_factory=list)
 
@@ -584,6 +585,7 @@ def _process_worker_items(
     tracking.healthy_workers.append(result)
     tracking.done_ids[wid] = []
     tracking.failed_reasons[wid] = {}
+    tracking.skipped_reasons[wid] = {}
     tracking.resolved_ids[wid] = set()
 
     metrics.pages_crawled += result.pages_crawled
@@ -703,6 +705,13 @@ def _process_status_event(
         if matched_doc_id is not None:
             tracking.done_ids[wid].append(matched_doc_id)
             tracking.resolved_ids[wid].add(matched_doc_id)
+    elif item.event_type == "skipped":
+        if matched_doc_id is not None:
+            reason = getattr(item, "skip_reason", None) or "skipped"
+            tracking.skipped_reasons.setdefault(wid, {}).setdefault(reason, []).append(
+                matched_doc_id
+            )
+            tracking.resolved_ids[wid].add(matched_doc_id)
     elif item.event_type == "transient_failure":
         if item.doc_id.strip() in tracking.known_doc_ids:
             ctx.db_call(
@@ -798,8 +807,20 @@ def _finalize_wave_frontier(
             ctx.db_call(ctx.mark_done_fn, done_ids, worker_id=wid, **ctx.db_kwargs)
 
         done_set = set(done_ids)
+        skipped_set: set[str] = set()
+        for reason, skipped_ids in tracking.skipped_reasons.get(wid, {}).items():
+            deduped_skipped = [
+                doc_id for doc_id in dict.fromkeys(skipped_ids) if doc_id not in done_set
+            ]
+            if deduped_skipped:
+                skipped_set.update(deduped_skipped)
+                ctx.db_call(ctx.mark_skipped_fn, deduped_skipped, reason=reason, **ctx.db_kwargs)
+
+        excluded_from_failed = done_set | skipped_set
         for reason, failed_ids in tracking.failed_reasons.get(wid, {}).items():
-            deduped = [doc_id for doc_id in dict.fromkeys(failed_ids) if doc_id not in done_set]
+            deduped = [
+                doc_id for doc_id in dict.fromkeys(failed_ids) if doc_id not in excluded_from_failed
+            ]
             if deduped:
                 ctx.db_call(ctx.mark_failed_fn, deduped, error=reason, **ctx.db_kwargs)
 

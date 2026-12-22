@@ -73,6 +73,7 @@ from crawler_nlp.url_utils import (
 logger = logging.getLogger(__name__)
 
 PLAYWRIGHT_FALLBACK_MIN_CHARS = 200
+_ALLOWED_HTTP_STATUS_CODES: tuple[int, ...] = (304, *range(400, 600))
 ATTACHMENT_PRIORITY = 10
 SEED_PRIORITY = 5
 HTML_PRIORITY = 0
@@ -1184,7 +1185,7 @@ class HustSpider(scrapy.Spider):
                     headers["If-Modified-Since"] = known.last_modified
 
         meta: dict[str, Any] = {
-            "handle_httpstatus_all": True,
+            "handle_httpstatus_list": list(_ALLOWED_HTTP_STATUS_CODES),
             "anchor_text": anchor_text,
             "extended_text": extended_text,
         }
@@ -1262,17 +1263,55 @@ class HustSpider(scrapy.Spider):
                 requests.append(req)
         return requests
 
-    def parse(self, response: Response) -> Any:
-        if "download_stopped" in response.flags:
-            return
-        if not self.is_url_in_scope(response.url):
-            logger.warning("Dropping off-scope response after redirect: %s", response.url)
-            return
+    def _emit_skipped(
+        self,
+        *,
+        doc_id: str,
+        canonical_url: str,
+        skip_reason: str,
+        origin_url: str | None = None,
+        http_status: int | None = None,
+        etag: str | None = None,
+        last_modified: str | None = None,
+    ) -> CrawlStatusEvent:
+        return self._emit(
+            CrawlStatusEvent(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                http_status=http_status,
+                etag=etag,
+                last_modified=last_modified,
+                event_type="skipped",
+                origin_url=origin_url,
+                skip_reason=skip_reason,
+            )
+        )
 
+    def parse(self, response: Response) -> Any:
         canonical_url = canonicalize_url(response.url)
         origin_url = _resolve_origin_url(response)
         doc_id = compute_doc_id(canonical_url)
         subdomain = extract_subdomain(canonical_url)
+
+        if "download_stopped" in response.flags:
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                skip_reason="download_stopped",
+            )
+            return
+        if not self.is_url_in_scope(response.url):
+            logger.warning("Dropping off-scope response after redirect: %s", response.url)
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                skip_reason="off_scope_redirect",
+            )
+            return
 
         if not response.meta.get("playwright_retried") and not response.meta.get(
             "playwright_fallback_to_http"
@@ -1285,6 +1324,19 @@ class HustSpider(scrapy.Spider):
         etag = _decode_header(response.headers, "ETag", max_len=255)
         last_modified = _decode_header(response.headers, "Last-Modified", max_len=255)
         known = self.known_urls.get(canonical_url)
+
+        if is_crawler_trap(canonical_url):
+            logger.info("Skipping crawler trap URL after redirect: %s", canonical_url)
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                etag=etag,
+                last_modified=last_modified,
+                skip_reason="crawler_trap",
+            )
+            return
 
         if response.status == 304:
             yield self._emit(
@@ -1330,6 +1382,15 @@ class HustSpider(scrapy.Spider):
 
         if response.status < 200 or response.status >= 300:
             logger.info("Ignoring non-2xx HTTP %s for %s", response.status, canonical_url)
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                etag=etag,
+                last_modified=last_modified,
+                skip_reason=f"non_2xx_http_{response.status}",
+            )
             return
 
         content_type = _decode_header(response.headers, "Content-Type")
@@ -1340,6 +1401,15 @@ class HustSpider(scrapy.Spider):
             content_disposition=content_disposition,
         )
         if doc_type is None:
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                etag=etag,
+                last_modified=last_modified,
+                skip_reason="unsupported_doc_type",
+            )
             return
 
         crawled_at = datetime.now(timezone.utc)
@@ -1351,6 +1421,15 @@ class HustSpider(scrapy.Spider):
                     len(response.body),
                     self.crawler_settings.max_attachment_bytes,
                     canonical_url,
+                )
+                yield self._emit_skipped(
+                    doc_id=doc_id,
+                    canonical_url=canonical_url,
+                    origin_url=origin_url,
+                    http_status=response.status,
+                    etag=etag,
+                    last_modified=last_modified,
+                    skip_reason="oversized_attachment",
                 )
                 return
             filename = extract_filename(canonical_url, content_disposition) or f"{doc_id[:12]}.{doc_type}"
@@ -1381,16 +1460,14 @@ class HustSpider(scrapy.Spider):
 
         if _is_undefined_url(canonical_url) or _is_undefined_url(origin_url):
             logger.info("Dropping /undefined URL: %s", canonical_url)
-            yield self._emit(
-                CrawlStatusEvent(
-                    doc_id=doc_id,
-                    canonical_url=canonical_url,
-                    http_status=response.status,
-                    etag=etag,
-                    last_modified=last_modified,
-                    event_type="gone",
-                    origin_url=origin_url,
-                )
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                etag=etag,
+                last_modified=last_modified,
+                skip_reason="undefined_url",
             )
             return
 
@@ -1455,16 +1532,14 @@ class HustSpider(scrapy.Spider):
 
         if _is_soft_404(extracted.title_raw, extracted.content_raw):
             logger.info("Dropping soft-404 page: %s (title=%r)", canonical_url, extracted.title_raw)
-            yield self._emit(
-                CrawlStatusEvent(
-                    doc_id=doc_id,
-                    canonical_url=canonical_url,
-                    http_status=response.status,
-                    etag=etag,
-                    last_modified=last_modified,
-                    event_type="gone",
-                    origin_url=origin_url,
-                )
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                etag=etag,
+                last_modified=last_modified,
+                skip_reason="soft_404",
             )
             return
 
@@ -1474,28 +1549,46 @@ class HustSpider(scrapy.Spider):
                 len(extracted.content_raw.strip()),
                 canonical_url,
             )
-            yield self._emit(
-                CrawlStatusEvent(
-                    doc_id=doc_id,
-                    canonical_url=canonical_url,
-                    http_status=response.status,
-                    etag=etag,
-                    last_modified=last_modified,
-                    event_type="gone",
-                    origin_url=origin_url,
-                )
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=response.status,
+                etag=etag,
+                last_modified=last_modified,
+                skip_reason="thin_content",
             )
             return
 
         yield self._emit(payload)
-        for child_req in self._yield_child_links(extracted.links):
-            yield child_req
+        if self.crawler_settings.max_depth != 0:
+            for child_req in self._yield_child_links(extracted.links):
+                yield child_req
 
     def handle_error(self, failure: Failure) -> Any:
+        request = getattr(failure, "request", None)
         if failure.check(IgnoreRequest):
+            if request is None:
+                return
+            if request.meta.get("is_robotstxt_request") or urlsplit(request.url).path == "/robots.txt":
+                return
+            err_text = str(failure.value).lower()
+            if "robots" in err_text:
+                skip_reason = "robots_txt"
+            elif "off-scope" in err_text:
+                skip_reason = "off_scope_redirect"
+            else:
+                skip_reason = "ignore_request"
+            canonical_url = canonicalize_url(request.url)
+            origin_url = _resolve_request_origin_url(request, canonical_url)
+            yield self._emit_skipped(
+                doc_id=compute_doc_id(canonical_url),
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                skip_reason=skip_reason,
+            )
             return
 
-        request = getattr(failure, "request", None)
         if request is None:
             return
 
@@ -1524,7 +1617,8 @@ class HustSpider(scrapy.Spider):
                 )
                 retry_meta = dict(request.meta)
                 retry_meta["ssl_fallback_retried"] = True
-                retry_meta["handle_httpstatus_all"] = True
+                retry_meta["handle_httpstatus_list"] = list(_ALLOWED_HTTP_STATUS_CODES)
+                retry_meta.pop("handle_httpstatus_all", None)
                 if retry_meta.get("playwright"):
                     retry_meta["playwright_context"] = "insecure"
                     ctx_kwargs = dict(retry_meta.get("playwright_context_kwargs") or {})
@@ -1597,10 +1691,14 @@ class HustScopeDownloaderMiddleware:
     def from_crawler(cls, crawler: Crawler) -> Self:
         return cls(crawler)
 
-    def process_request(self, request: Request) -> None:
+    def process_request(self, request: Request) -> Response | None:
         spider = self._crawler.spider if self._crawler is not None else None
-        if isinstance(spider, HustSpider) and not spider.is_url_in_scope(request.url):
-            raise IgnoreRequest(f"Off-scope URL blocked: {request.url}")
+        scope_fn = getattr(spider, "is_url_in_scope", None)
+        if callable(scope_fn) and not scope_fn(request.url):
+            # Return synthetic empty response so Scrapy sends zero network traffic
+            # and routes directly to HustSpider.parse() to emit skipped(off_scope_redirect).
+            return Response(url=request.url, status=204, body=b"", request=request)
+        return None
 
 
 def build_scrapy_settings(
@@ -1643,7 +1741,7 @@ def build_scrapy_settings(
         "AUTOTHROTTLE_TARGET_CONCURRENCY": float(per_domain_concurrent),
         "DOWNLOAD_TIMEOUT": 30,
         "RETRY_TIMES": 1,
-        "HTTPERROR_ALLOW_ALL": True,
+        "HTTPERROR_ALLOWED_CODES": list(_ALLOWED_HTTP_STATUS_CODES),
         "REDIRECT_ENABLED": True,
         "COOKIES_ENABLED": False,
         "TELNETCONSOLE_ENABLED": False,
@@ -1653,7 +1751,7 @@ def build_scrapy_settings(
         "REQUEST_FINGERPRINTER_CLASS": "crawler_nlp.spider.HustRequestFingerprinter",
         "DOWNLOADER_CLIENTCONTEXTFACTORY": "crawler_nlp.spider.HustClientContextFactory",
         "DOWNLOADER_MIDDLEWARES": {
-            "crawler_nlp.spider.HustScopeDownloaderMiddleware": 543,
+            "crawler_nlp.spider.HustScopeDownloaderMiddleware": 40,
         },
         "ALLOW_INSECURE_SSL_DOMAINS": list(settings.allow_insecure_ssl_domains),
         "ALLOW_INSECURE_SSL_FALLBACK_HUST": allow_ssl_fallback,

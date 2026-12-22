@@ -1585,3 +1585,33 @@ def test_run_crawl_cli_discovery_parallel_continuous_and_stats_flags(
     ):
         with pytest.raises(SystemExit):
             run_crawl.main(bad_args)
+
+
+def test_scheduler_process_status_event_handles_skipped_safely() -> None:
+    skipped_event = CrawlStatusEvent(
+        doc_id=compute_doc_id("https://hust.edu.vn/skip-me"),
+        canonical_url="https://hust.edu.vn/skip-me",
+        event_type="skipped",
+        origin_url="https://hust.edu.vn/skip-me",
+        skip_reason="robots_txt",
+    )
+    result = scheduler_module._process_status_event(
+        skipped_event,
+        known_doc_ids=set(),
+        db_kwargs={},
+    )
+    assert result == (0, 0, 0, 0)
+
+    fake_db = FakePostgresConnection()
+    summary = run_crawl_cycle(
+        CrawlerSettings(),
+        seeds=["https://hust.edu.vn/skip-me"],
+        sync=False,
+        enable_playwright=False,
+        conn=fake_db,
+        spider_runner=lambda *_a, **_kw: ([skipped_event], 1),
+    )
+    assert summary.status == "COMPLETED"
+    assert summary.errors_count == 0
+    assert summary.gone_marked == 0
+    assert summary.transient_failures == 0

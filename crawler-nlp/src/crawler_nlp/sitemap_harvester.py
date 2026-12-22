@@ -5,10 +5,11 @@ from email.utils import parsedate_to_datetime
 import gzip
 import logging
 import re
+import socket
 import ssl
 import xml.etree.ElementTree as ET
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -408,24 +409,32 @@ async def harvest_sitemaps_async(
     *,
     concurrency: int = 16,
     per_host_concurrency: int = 1,
-    per_host_delay_seconds: float = 0.5,
+    per_host_delay_seconds: float = 1.5,
+    per_ip_delay_seconds: float | None = None,
     max_retries: int = _MAX_TRANSIENT_RETRIES,
+    max_consecutive_429: int = 2,
     max_sitemaps_per_host: int = 50,
     max_depth: int = 3,
     timeout_seconds: float = 12.0,
     allow_insecure_ssl: bool = True,
     client: httpx.AsyncClient | None = None,
     insecure_client: httpx.AsyncClient | None = None,
+    resolve_ip_fn: Callable[[str], str] | None = None,
 ) -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
     """Concurrently harvest and recursively expand sitemaps across HUST subdomains."""
+    effective_delay = (
+        per_host_delay_seconds if per_ip_delay_seconds is None else per_ip_delay_seconds
+    )
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     if per_host_concurrency < 1:
         raise ValueError("per_host_concurrency must be >= 1")
-    if per_host_delay_seconds < 0:
+    if effective_delay < 0:
         raise ValueError("per_host_delay_seconds must be >= 0")
     if max_retries < 0:
         raise ValueError("max_retries must be >= 0")
+    if max_consecutive_429 < 1:
+        raise ValueError("max_consecutive_429 must be >= 1")
     if max_sitemaps_per_host < 1:
         raise ValueError("max_sitemaps_per_host must be >= 1")
     if max_depth < 0:
@@ -453,9 +462,13 @@ async def harvest_sitemaps_async(
         )
 
     semaphore = asyncio.Semaphore(concurrency)
-    host_semaphores: dict[str, asyncio.Semaphore] = {}
-    host_delay_locks: dict[str, asyncio.Lock] = {}
-    host_last_request_at: dict[str, float] = {}
+    ip_semaphores: dict[str, asyncio.Semaphore] = {}
+    ip_delay_locks: dict[str, asyncio.Lock] = {}
+    ip_last_request_at: dict[str, float] = {}
+    resolved_ip_cache: dict[str, str] = {}
+    host_resolve_locks: dict[str, asyncio.Lock] = {}
+    host_consecutive_429: dict[str, int] = {}
+    circuit_open_hosts: set[str] = set()
     insecure_client_lock = asyncio.Lock()
     insecure_hosts: set[str] = set()
     visited_sitemaps: set[str] = set()
@@ -514,25 +527,50 @@ async def harvest_sitemaps_async(
                     )
             return fallback_insecure_client
 
-        async def _wait_for_host_slot(host: str) -> None:
-            if per_host_delay_seconds <= 0:
+        async def _resolve_rate_key(host: str) -> str:
+            cached = resolved_ip_cache.get(host)
+            if cached is not None:
+                return cached
+            lock = host_resolve_locks.setdefault(host, asyncio.Lock())
+            async with lock:
+                cached = resolved_ip_cache.get(host)
+                if cached is not None:
+                    return cached
+                if resolve_ip_fn is not None:
+                    try:
+                        ip = (resolve_ip_fn(host) or "").strip()
+                    except OSError:
+                        ip = ""
+                else:
+                    try:
+                        infos = await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                        ip = str(infos[0][4][0]).strip() if infos else ""
+                    except OSError:
+                        ip = ""
+                key = ip or host
+                resolved_ip_cache[host] = key
+                return key
+
+        async def _wait_for_rate_slot(rate_key: str) -> None:
+            if effective_delay <= 0:
                 return
-            lock = host_delay_locks.setdefault(host, asyncio.Lock())
+            lock = ip_delay_locks.setdefault(rate_key, asyncio.Lock())
             async with lock:
                 now = loop.time()
-                last_at = host_last_request_at.get(host)
+                last_at = ip_last_request_at.get(rate_key)
                 if last_at is not None:
-                    wait_seconds = per_host_delay_seconds - (now - last_at)
+                    wait_seconds = effective_delay - (now - last_at)
                     if wait_seconds > 0:
                         await asyncio.sleep(wait_seconds)
-                host_last_request_at[host] = loop.time()
+                ip_last_request_at[rate_key] = loop.time()
 
         async def _fetch_once(current_url: str, host: str) -> tuple[httpx.Response | None, str | None]:
             scheme = urlsplit(current_url).scheme.lower()
-            host_sem = host_semaphores.setdefault(host, asyncio.Semaphore(per_host_concurrency))
-            async with host_sem:
+            rate_key = await _resolve_rate_key(host)
+            rate_sem = ip_semaphores.setdefault(rate_key, asyncio.Semaphore(per_host_concurrency))
+            async with rate_sem:
                 async with semaphore:
-                    await _wait_for_host_slot(host)
+                    await _wait_for_rate_slot(rate_key)
                     use_insecure = allow_insecure_ssl and scheme == "https" and host in insecure_hosts
                     active_client = await _get_insecure_client() if use_insecure else secure_client
                     try:
@@ -563,6 +601,8 @@ async def harvest_sitemaps_async(
             current_url = target_url
             for _ in range(_MAX_REDIRECTS + 1):
                 host = extract_subdomain(current_url)
+                if host in circuit_open_hosts:
+                    return None, f"Circuit breaker open for {host} (repeated HTTP 429); skipped {current_url}"
                 resp: httpx.Response | None = None
                 err: str | None = None
                 for attempt in range(max_retries + 1):
@@ -590,6 +630,18 @@ async def harvest_sitemaps_async(
                     break
 
                 assert resp is not None
+                if resp.status_code == 429:
+                    streak = host_consecutive_429.get(host, 0) + 1
+                    host_consecutive_429[host] = streak
+                    if streak >= max_consecutive_429 and host not in circuit_open_hosts:
+                        circuit_open_hosts.add(host)
+                        logger.warning(
+                            "Opening sitemap circuit breaker for %s after %d consecutive HTTP 429 responses",
+                            host,
+                            streak,
+                        )
+                elif resp.status_code < 500:
+                    host_consecutive_429[host] = 0
                 if resp.status_code in _REDIRECT_STATUS_CODES and "location" in resp.headers:
                     next_url = urljoin(current_url, resp.headers["location"])
                     if not is_allowed_hust_url(next_url):
@@ -609,13 +661,17 @@ async def harvest_sitemaps_async(
 
         async def _process_explicit_sitemap(sitemap_url: str, depth: int) -> None:
             nonlocal sitemaps_fetched
+            host = extract_subdomain(sitemap_url)
+            if host in circuit_open_hosts:
+                return
             reserved = _try_reserve_sitemap(sitemap_url)
             if reserved is None:
                 return
 
             resp, err = await _fetch_url(reserved)
             if err is not None:
-                errors.append(err)
+                if extract_subdomain(reserved) not in circuit_open_hosts:
+                    errors.append(err)
                 return
             assert resp is not None
 
@@ -650,6 +706,8 @@ async def harvest_sitemaps_async(
             found_valid = False
 
             for path in COMMON_SITEMAP_PATHS:
+                if host in circuit_open_hosts:
+                    break
                 if host_sitemap_counts.get(host, 0) >= max_sitemaps_per_host:
                     break
                 cand_url = _normalize_fetch_url(urljoin(origin, path))

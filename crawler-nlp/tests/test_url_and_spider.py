@@ -522,14 +522,15 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     spider = HustSpider(settings=CrawlerSettings(spa_domains=("spa.hust.edu.vn",)))
     thin_html = b"<html><head><title>SPA Shell</title></head><body><div id='app'>Loading</div></body></html>"
 
-    # Non-SPA host with thin HTML must NOT open Playwright and must emit gone
+    # Non-SPA host with thin HTML must NOT open Playwright and must emit skipped
     non_spa_url = "https://hust.edu.vn/thin-non-spa"
     non_spa_req = Request(non_spa_url, meta={"handle_httpstatus_all": True})
     non_spa_resp = HtmlResponse(url=non_spa_url, request=non_spa_req, body=thin_html, encoding="utf-8", status=200)
     non_spa_out = list(spider.parse(non_spa_resp))
     assert len(non_spa_out) == 1
     assert isinstance(non_spa_out[0], CrawlStatusEvent)
-    assert non_spa_out[0].event_type == "gone"
+    assert non_spa_out[0].event_type == "skipped"
+    assert non_spa_out[0].skip_reason == "thin_content"
 
     # Explicit SPA host with thin HTML retries once via Playwright
     thin_url = "https://spa.hust.edu.vn/spa-page"
@@ -545,7 +546,7 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     assert retry_req.dont_filter is True
     assert b"If-None-Match" not in retry_req.headers
 
-    # Even if Playwright still renders < 60 chars, it must emit gone (not junk payload) and NOT retry again
+    # Even if Playwright still renders < 60 chars, it must emit skipped (not junk payload) and NOT retry again
     resp2 = HtmlResponse(
         url=thin_url,
         request=retry_req,
@@ -556,7 +557,8 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     out2 = list(spider.parse(resp2))
     assert len(out2) == 1
     assert isinstance(out2[0], CrawlStatusEvent)
-    assert out2[0].event_type == "gone"
+    assert out2[0].event_type == "skipped"
+    assert out2[0].skip_reason == "thin_content"
 
     # If Playwright crashes/cannot start during fallback retry, recover static payload safely
     assert list(spider.handle_error(Failure(RuntimeError("No request")))) == []
@@ -627,10 +629,22 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     assert isinstance(net_out[0], CrawlStatusEvent)
     assert net_out[0].event_type == "transient_failure"
 
-    # IgnoreRequest must emit nothing
-    ign_fail = Failure(IgnoreRequest("offsite"))
+    # IgnoreRequest must emit skipped event with appropriate skip_reason
+    ign_fail = Failure(IgnoreRequest("off-scope URL blocked"))
     ign_fail.request = net_req  # type: ignore[attr-defined]
-    assert list(spider.handle_error(ign_fail)) == []
+    ign_out = list(spider.handle_error(ign_fail))
+    assert len(ign_out) == 1
+    assert isinstance(ign_out[0], CrawlStatusEvent)
+    assert ign_out[0].event_type == "skipped"
+    assert ign_out[0].skip_reason == "off_scope_redirect"
+
+    robots_fail = Failure(IgnoreRequest("Forbidden by robots.txt"))
+    robots_fail.request = net_req  # type: ignore[attr-defined]
+    robots_out = list(spider.handle_error(robots_fail))
+    assert len(robots_out) == 1
+    assert isinstance(robots_out[0], CrawlStatusEvent)
+    assert robots_out[0].event_type == "skipped"
+    assert robots_out[0].skip_reason == "robots_txt"
 
 
 def test_spider_status_events_link_prioritization_and_attachment_limit() -> None:
@@ -647,7 +661,11 @@ def test_spider_status_events_link_prioritization_and_attachment_limit() -> None
         assert items[0].http_status == status
 
     forbidden = Response(url="https://hust.edu.vn/secret", status=403, request=Request("https://hust.edu.vn/secret"))
-    assert list(spider.parse(forbidden)) == []
+    forbidden_out = list(spider.parse(forbidden))
+    assert len(forbidden_out) == 1
+    assert isinstance(forbidden_out[0], CrawlStatusEvent)
+    assert forbidden_out[0].event_type == "skipped"
+    assert forbidden_out[0].skip_reason == "non_2xx_http_403"
 
     # HTML with >= 200 chars + attachment/html/media/external links
     long_text = "Đại học Bách khoa Hà Nội thông báo tuyển sinh và học bổng sinh viên. " * 6
@@ -703,7 +721,11 @@ def test_spider_status_events_link_prioritization_and_attachment_limit() -> None
         body=b"%PDF-1.4 " + (b"x" * 100),
         request=Request("https://hust.edu.vn/files/big.pdf"),
     )
-    assert list(spider.parse(big_pdf)) == []
+    big_pdf_out = list(spider.parse(big_pdf))
+    assert len(big_pdf_out) == 1
+    assert isinstance(big_pdf_out[0], CrawlStatusEvent)
+    assert big_pdf_out[0].event_type == "skipped"
+    assert big_pdf_out[0].skip_reason == "oversized_attachment"
 
 
 # ---------------------------------------------------------------------------
@@ -1389,11 +1411,15 @@ def test_extract_html_strips_boilerplate_and_unescapes_entities() -> None:
 def test_spider_blocks_3xx_429_5xx_soft404_undefined_and_thin_pages() -> None:
     spider = HustSpider(settings=CrawlerSettings(spa_domains=("sv-ctt.hust.edu.vn",)))
 
-    # 3xx (other than 304) and 403 emit nothing
+    # 3xx (other than 304) and 403 emit skipped
     for status in (301, 302, 307, 403):
         url = f"https://hust.edu.vn/redir-{status}"
         resp = Response(url=url, status=status, request=Request(url))
-        assert list(spider.parse(resp)) == []
+        out = list(spider.parse(resp))
+        assert len(out) == 1
+        assert isinstance(out[0], CrawlStatusEvent)
+        assert out[0].event_type == "skipped"
+        assert out[0].skip_reason == f"non_2xx_http_{status}"
 
     # 429, 408, 5xx emit transient_failure
     for status in (408, 429, 500, 502, 503):
@@ -1405,7 +1431,7 @@ def test_spider_blocks_3xx_429_5xx_soft404_undefined_and_thin_pages() -> None:
         assert out[0].event_type == "transient_failure"
         assert out[0].http_status == status
 
-    # Soft-404 pages emit gone
+    # Soft-404 pages emit skipped
     soft404_html = (
         "<html><head><title>404 Not Found</title></head>"
         "<body><main><p>Error code: 404 - Page Not Found. Không tìm thấy trang bạn yêu cầu trên hệ thống.</p></main></body></html>"
@@ -1420,9 +1446,10 @@ def test_spider_blocks_3xx_429_5xx_soft404_undefined_and_thin_pages() -> None:
     soft404_out = list(spider.parse(soft404_resp))
     assert len(soft404_out) == 1
     assert isinstance(soft404_out[0], CrawlStatusEvent)
-    assert soft404_out[0].event_type == "gone"
+    assert soft404_out[0].event_type == "skipped"
+    assert soft404_out[0].skip_reason == "soft_404"
 
-    # URL ending in /undefined emits gone even if content is long
+    # URL ending in /undefined emits skipped even if content is long
     long_body = ("Đại học Bách khoa Hà Nội thông báo quan trọng về lịch học. " * 10).encode("utf-8")
     undef_resp = HtmlResponse(
         url="https://hust.edu.vn/uploads/undefined",
@@ -1434,9 +1461,10 @@ def test_spider_blocks_3xx_429_5xx_soft404_undefined_and_thin_pages() -> None:
     undef_out = list(spider.parse(undef_resp))
     assert len(undef_out) == 1
     assert isinstance(undef_out[0], CrawlStatusEvent)
-    assert undef_out[0].event_type == "gone"
+    assert undef_out[0].event_type == "skipped"
+    assert undef_out[0].skip_reason in {"undefined_url", "crawler_trap"}
 
-    # Thin HTML (< 60 chars) on non-SPA host emits gone without Playwright retry
+    # Thin HTML (< 60 chars) on non-SPA host emits skipped without Playwright retry
     thin_resp = HtmlResponse(
         url="https://hust.edu.vn/short-page",
         status=200,
@@ -1447,7 +1475,8 @@ def test_spider_blocks_3xx_429_5xx_soft404_undefined_and_thin_pages() -> None:
     thin_out = list(spider.parse(thin_resp))
     assert len(thin_out) == 1
     assert isinstance(thin_out[0], CrawlStatusEvent)
-    assert thin_out[0].event_type == "gone"
+    assert thin_out[0].event_type == "skipped"
+    assert thin_out[0].skip_reason == "thin_content"
 
 
 def test_extract_published_at_nukeviet_wordpress_and_jsonld() -> None:
@@ -1604,3 +1633,218 @@ def test_url_utils_blocks_junk_urls() -> None:
         "https://ctt.hust.edu.vn/account/login.aspx",
     ):
         assert is_crawler_trap(junk) is True, f"Expected junk URL to be blocked: {junk}"
+
+
+def test_max_depth_zero_does_not_yield_child_links_and_keeps_outlinks() -> None:
+    spider = HustSpider(settings=CrawlerSettings(max_depth=0))
+    body_text = "Đại học Bách khoa Hà Nội thông báo chương trình đào tạo và học bổng năm 2026. " * 5
+    html = (
+        f"<html><head><title>Thông báo</title></head><body><main>"
+        f"<p>{body_text}</p><a href='/child-article'>Bài con</a>"
+        f"</main></body></html>"
+    ).encode("utf-8")
+    resp = HtmlResponse(
+        url="https://hust.edu.vn/parent",
+        status=200,
+        body=html,
+        encoding="utf-8",
+        request=Request("https://hust.edu.vn/parent"),
+    )
+    out = list(spider.parse(resp))
+    assert len(out) == 1
+    assert isinstance(out[0], CrawledPagePayload)
+    assert any("child-article" in link.target_url for link in out[0].outlinks)
+
+
+def test_spider_skipped_events_and_serialization_roundtrip() -> None:
+    ev = CrawlStatusEvent(
+        doc_id="s1",
+        canonical_url="https://hust.edu.vn/blocked",
+        event_type="skipped",
+        origin_url="https://hust.edu.vn/orig",
+        skip_reason="robots_txt",
+    )
+    restored = deserialize_crawl_item(serialize_crawl_item(ev))
+    assert isinstance(restored, CrawlStatusEvent)
+    assert restored.event_type == "skipped"
+    assert restored.skip_reason == "robots_txt"
+    assert restored.origin_url == "https://hust.edu.vn/orig"
+
+    # Redirected to login trap emits skipped(crawler_trap)
+    spider = HustSpider(settings=CrawlerSettings(max_depth=0))
+    trap_resp = HtmlResponse(
+        url="https://cms.tsdtlt.hust.edu.vn/login",
+        status=200,
+        body=b"<html><body>Login</body></html>",
+        encoding="utf-8",
+        request=Request(
+            "https://cms.tsdtlt.hust.edu.vn/login",
+            meta={"redirect_urls": ["https://cms.tsdtlt.hust.edu.vn/"]},
+        ),
+    )
+    trap_out = list(spider.parse(trap_resp))
+    assert len(trap_out) == 1
+    assert isinstance(trap_out[0], CrawlStatusEvent)
+    assert trap_out[0].event_type == "skipped"
+    assert trap_out[0].skip_reason == "crawler_trap"
+    assert trap_out[0].origin_url == "https://cms.tsdtlt.hust.edu.vn/"
+
+    # Off-scope redirect emits skipped(off_scope_redirect)
+    off_resp = Response(
+        url="https://evil.example.com/",
+        status=200,
+        request=Request(
+            "https://evil.example.com/",
+            meta={"redirect_urls": ["https://hust.edu.vn/go-out"]},
+        ),
+    )
+    off_out = list(spider.parse(off_resp))
+    assert len(off_out) == 1
+    assert isinstance(off_out[0], CrawlStatusEvent)
+    assert off_out[0].event_type == "skipped"
+    assert off_out[0].skip_reason == "off_scope_redirect"
+    assert off_out[0].origin_url == "https://hust.edu.vn/go-out"
+
+    # Unsupported content type emits skipped(unsupported_doc_type)
+    unsup_resp = Response(
+        url="https://hust.edu.vn/archive.zip",
+        status=200,
+        headers={b"Content-Type": b"application/zip"},
+        request=Request("https://hust.edu.vn/archive.zip"),
+    )
+    unsup_out = list(spider.parse(unsup_resp))
+    assert len(unsup_out) == 1
+    assert isinstance(unsup_out[0], CrawlStatusEvent)
+    assert unsup_out[0].event_type == "skipped"
+    assert unsup_out[0].skip_reason == "unsupported_doc_type"
+
+
+def test_is_technical_subdomain_strict_label_matching() -> None:
+    from crawler_nlp.url_utils import is_technical_subdomain
+
+    for tech in (
+        "api.giving.hust.edu.vn",
+        "api-uat.giving.hust.edu.vn",
+        "bkoffice-api.hust.edu.vn",
+        "mail.hust.edu.vn",
+        "webmail.hust.edu.vn",
+        "sso.giving.hust.edu.vn",
+        "login.icech.hust.edu.vn",
+        "hust-dev.hust.edu.vn",
+        "test.hust.edu.vn",
+        "ns1.hust.edu.vn",
+        "crl-root-ca.hust.edu.vn",
+        "credentials-manager.bksign.hust.edu.vn",
+    ):
+        assert is_technical_subdomain(tech) is True, f"Should block technical host: {tech}"
+        assert is_crawler_trap(f"https://{tech}/") is True
+
+    for valid in (
+        "hust.edu.vn",
+        "soict.hust.edu.vn",
+        "cms.tsdtlt.hust.edu.vn",
+        "contest.hust.edu.vn",
+        "demographics.hust.edu.vn",
+        "development-studies.hust.edu.vn",
+        "sme.hust.edu.vn",
+        "fami.hust.edu.vn",
+    ):
+        assert is_technical_subdomain(valid) is False, f"Must not block valid host: {valid}"
+
+
+def test_scrapy_settings_and_request_allow_redirect_middleware_for_301_308() -> None:
+    cfg = build_scrapy_settings(CrawlerSettings(), enable_playwright=False)
+    assert "HTTPERROR_ALLOW_ALL" not in cfg
+    assert cfg["REDIRECT_ENABLED"] is True
+    allowed = set(cfg["HTTPERROR_ALLOWED_CODES"])
+    assert {304, 403, 404, 429, 500, 503}.issubset(allowed)
+    assert allowed.isdisjoint({301, 302, 303, 307, 308})
+
+    spider = HustSpider(settings=CrawlerSettings(max_depth=0))
+    req = spider._build_request("https://hust.edu.vn/gioi-thieu")
+    assert req is not None
+    assert "handle_httpstatus_all" not in req.meta
+    req_allowed = set(req.meta["handle_httpstatus_list"])
+    assert 304 in req_allowed and 404 in req_allowed and 429 in req_allowed
+    assert req_allowed.isdisjoint({301, 302, 303, 307, 308})
+
+
+def test_spider_follows_301_and_308_trailing_slash_redirects_and_blocks_offscope() -> None:
+    long_body = (
+        "Đại học Bách khoa Hà Nội công bố thông tin giới thiệu và tuyển sinh chính quy năm 2026. "
+        * 4
+    )
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/robots.txt":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"User-agent: *\nAllow: /\n")
+            elif self.path == "/gioi-thieu":
+                self.send_response(301)
+                self.send_header("Location", "/gioi-thieu/")
+                self.end_headers()
+            elif self.path == "/album":
+                self.send_response(308)
+                self.send_header("Location", "/album/")
+                self.end_headers()
+            elif self.path in {"/gioi-thieu/", "/album/"}:
+                html = (
+                    f"<html><head><title>Trang {self.path}</title></head>"
+                    f"<body><main><p>{long_body}</p></main></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(html)
+            elif self.path == "/go-external":
+                self.send_response(302)
+                self.send_header("Location", "https://evil.example.org/phish")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        settings = CrawlerSettings(
+            max_pages=10,
+            max_depth=0,
+            download_delay=0.0,
+            concurrent_requests=2,
+        )
+        items, _ = run_spider_collect(
+            settings,
+            seeds=[
+                f"{base_url}/gioi-thieu",
+                f"{base_url}/album",
+                f"{base_url}/go-external",
+            ],
+            allow_hosts=("127.0.0.1",),
+            enable_playwright=False,
+        )
+        pages = {p.origin_url: p for p in items if isinstance(p, CrawledPagePayload)}
+        assert f"{base_url}/gioi-thieu" in pages
+        assert pages[f"{base_url}/gioi-thieu"].http_status == 200
+        assert f"{base_url}/album" in pages
+        assert pages[f"{base_url}/album"].http_status == 200
+        # Off-scope redirect must be blocked (never emitted as CrawledPagePayload)
+        assert not any("evil.example.org" in p.canonical_url for p in pages.values())
+        off_events = [
+            ev
+            for ev in items
+            if isinstance(ev, CrawlStatusEvent)
+            and ev.event_type == "skipped"
+            and ev.skip_reason == "off_scope_redirect"
+        ]
+        assert len(off_events) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

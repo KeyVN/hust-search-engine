@@ -595,7 +595,7 @@ def test_parallel_workers_run_concurrently_with_subdomain_isolation() -> None:
         ("ts.hust.edu.vn", "ts.hust.edu.vn"),
     }
     for _, subs, max_pages, out_dir in worker_batches:
-        assert max_pages == len(subs)
+        assert max_pages == len(subs) * 4
         assert not out_dir.exists()
 
     assert all(entry["status"] == "DONE" for entry in frontier.items.values())
@@ -1366,7 +1366,7 @@ def test_worker_settings_max_depth_zero_and_exact_batch_cap() -> None:
         pages_crawled_so_far=0,
     )
     assert worker.max_depth == 0
-    assert worker.max_pages == 3
+    assert worker.max_pages == 12
     assert worker.seed_urls == tuple(batch)
 
     # When remaining global budget < len(batch_urls), clamp to remaining budget.
@@ -1403,7 +1403,7 @@ def test_redirect_origin_url_matches_leased_doc_id_and_marks_done() -> None:
         **_: Any,
     ) -> tuple[list[Any], int]:
         assert worker_settings.max_depth == 0
-        assert worker_settings.max_pages == len(seeds)
+        assert worker_settings.max_pages == len(seeds) * 4
         page = _RedirectedPage(
             origin_url=origin_url,
             doc_id=compute_doc_id(target_canon),
@@ -1486,7 +1486,7 @@ def test_discovered_attachment_marked_done_and_outlinks_seeded_with_skip_already
         **_: Any,
     ) -> SpiderStreamResult:
         assert worker_settings.max_depth == 0
-        assert worker_settings.max_pages == len(seeds)
+        assert worker_settings.max_pages == len(seeds) * 4
         entries: list[dict[str, Any]] = []
         canon_seeds = {canonicalize_url(s) for s in seeds}
         if canonicalize_url(html_url) in canon_seeds:
@@ -1580,3 +1580,58 @@ def test_discovered_attachment_marked_done_and_outlinks_seeded_with_skip_already
     assert len(seed_kwargs_seen) == 1
     assert seed_kwargs_seen[0]["discovery_source"] == "outlink"
     assert seed_kwargs_seen[0]["skip_already_crawled"] is True
+
+
+def test_skipped_status_event_marks_frontier_skipped_not_failed() -> None:
+    fake_db = ThreadSafeCheckingFakePostgresConnection()
+    robots_url = "https://hust.edu.vn/blocked-by-robots"
+    thin_url = "https://soict.hust.edu.vn/too-thin"
+    robots_id = compute_doc_id(canonicalize_url(robots_url))
+    thin_id = compute_doc_id(canonicalize_url(thin_url))
+    frontier = InMemoryFrontier([robots_url, thin_url])
+
+    def fake_runner(
+        worker_settings: CrawlerSettings,
+        *,
+        seeds: Sequence[str],
+        **_: Any,
+    ) -> tuple[list[Any], int]:
+        assert worker_settings.max_depth == 0
+        items: list[Any] = []
+        for s in seeds:
+            canon = canonicalize_url(s)
+            reason = "robots_txt" if "robots" in canon else "thin_content"
+            items.append(
+                CrawlStatusEvent(
+                    doc_id=compute_doc_id(canon),
+                    canonical_url=canon,
+                    event_type="skipped",
+                    origin_url=canon,
+                    skip_reason=reason,
+                )
+            )
+        return items, len(seeds)
+
+    summary = run_parallel_crawl(
+        CrawlerSettings(max_pages=20),
+        workers=1,
+        waves=1,
+        wave_size=2,
+        sync=False,
+        conn=fake_db,
+        spider_runner=fake_runner,
+        lease_fn=frontier.lease_batch,
+        mark_done_fn=frontier.mark_done,
+        mark_failed_fn=frontier.mark_failed,
+        mark_skipped_fn=frontier.mark_skipped,
+        reclaim_fn=frontier.reclaim_expired,
+        release_fn=frontier.release_leases,
+        seed_urls_fn=frontier.seed,
+    )
+
+    assert summary.status == "COMPLETED"
+    assert summary.errors_count == 0
+    assert frontier.items[robots_id]["status"] == "SKIPPED"
+    assert frontier.items[robots_id]["last_error"] == "robots_txt"
+    assert frontier.items[thin_id]["status"] == "SKIPPED"
+    assert frontier.items[thin_id]["last_error"] == "thin_content"
