@@ -148,6 +148,7 @@ class CrawledPagePayload:
     crawled_at: datetime | None = None
     sapo: str = ""
     outlinks: tuple[DocumentLinkPayload, ...] = ()
+    origin_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +167,7 @@ class AttachmentDownloadPayload:
     http_status: int = 200
     crawled_at: datetime | None = None
     extended_text: str = ""
+    origin_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +180,7 @@ class CrawlStatusEvent:
     etag: str | None = None
     last_modified: str | None = None
     event_type: CrawlEventType = "transient_failure"
+    origin_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.event_type not in VALID_CRAWL_EVENT_TYPES:
@@ -217,6 +220,7 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
                 }
                 for link in item.outlinks
             ],
+            "origin_url": item.origin_url,
         }
     if isinstance(item, AttachmentDownloadPayload):
         return {
@@ -233,6 +237,7 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
             "http_status": item.http_status,
             "crawled_at": _format_dt(item.crawled_at),
             "extended_text": item.extended_text,
+            "origin_url": item.origin_url,
         }
     if isinstance(item, CrawlStatusEvent):
         return {
@@ -243,6 +248,7 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
             "etag": item.etag,
             "last_modified": item.last_modified,
             "event_type": item.event_type,
+            "origin_url": item.origin_url,
         }
     raise TypeError(f"Unsupported crawl item type: {type(item)!r}")
 
@@ -277,6 +283,7 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             crawled_at=_parse_dt(data.get("crawled_at")),
             sapo=str(data.get("sapo") or ""),
             outlinks=parsed_outlinks,
+            origin_url=data.get("origin_url"),
         )
     if kind == "attachment":
         return AttachmentDownloadPayload(
@@ -292,6 +299,7 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             http_status=int(data["http_status"]),
             crawled_at=_parse_dt(data.get("crawled_at")),
             extended_text=str(data.get("extended_text") or ""),
+            origin_url=data.get("origin_url"),
         )
     if kind == "status_event":
         return CrawlStatusEvent(
@@ -301,5 +309,6 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             etag=data.get("etag"),
             last_modified=data.get("last_modified"),
             event_type=data["event_type"],
+            origin_url=data.get("origin_url"),
         )
     raise ValueError(f"Unknown serialized crawl item kind: {kind!r}")

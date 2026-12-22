@@ -415,7 +415,7 @@ def test_pdf_fixtures_normal_vs_empty_and_multipage_scanned() -> None:
             anchor_text=None,
         )
         assert short_doc.is_scanned is True
-        assert short_doc.title_raw == "Quyet dinh 12"
+        assert short_doc.title_raw == "Ban scan quyet dinh so 12"
         assert "Quyet_dinh_12.pdf" in short_doc.content_raw
 
         multi_doc = extract_attachment_document(
@@ -519,3 +519,87 @@ def test_tika_client_raises_tika_extraction_error_on_timeout_http_and_invalid_js
     with TikaClient(base_url="http://tika:9998", timeout_seconds=15.0) as owned_tika:
         assert owned_tika.base_url == "http://tika:9998"
         assert owned_tika.timeout_seconds == 15.0
+
+
+def test_resolve_attachment_title_generic_anchor_uses_metadata_or_heading() -> None:
+    pdf_url = "https://ts.hust.edu.vn/uploads/2026/bang_phan_vi.pdf"
+    official_text = (
+        "BỘ GIÁO DỤC VÀ ĐÀO TẠO\n"
+        "ĐẠI HỌC BÁCH KHOA HÀ NỘI\n"
+        "CỘNG HOÀ XÃ HỘI CHỦ NGHĨA VIỆT NAM\n"
+        "Độc lập - Tự do - Hạnh phúc\n"
+        "Số: 123/TB-ĐHBK\n"
+        "Hà Nội, ngày 10 tháng 08 năm 2026\n"
+        "THÔNG BÁO BẢNG PHÂN VỊ QUY ĐỔI ĐIỂM XÉT TUYỂN\n"
+        "Nội dung chi tiết bảng quy đổi điểm."
+    )
+
+    # 1. Generic anchor ending with "TẠI ĐÂY" -> prefers dc:title when present
+    assert (
+        resolve_attachment_title(
+            "Bảng phân vị quy đổi điểm 2026",
+            "Chi tiết bảng quy đổi xem TẠI ĐÂY",
+            pdf_url,
+            content_text=official_text,
+        )
+        == "Bảng phân vị quy đổi điểm 2026"
+    )
+
+    # 2. Generic anchor without dc:title -> extracts real heading from Tika text
+    assert (
+        resolve_attachment_title(
+            None,
+            "Chi tiết bảng quy đổi xem TẠI ĐÂY",
+            pdf_url,
+            content_text=official_text,
+        )
+        == "THÔNG BÁO BẢNG PHÂN VỊ QUY ĐỔI ĐIỂM XÉT TUYỂN"
+    )
+
+    # 3. Other generic anchor phrases skip anchor in favor of Tika heading
+    for generic_anchor in (
+        "tại đây",
+        "xem tại đây",
+        "xem chi tiết",
+        "chi tiết",
+        "Download",
+        "tải về",
+        "tải xuống",
+        "link",
+        "click here",
+        "here",
+        "xem thêm",
+        "file đính kèm",
+    ):
+        assert (
+            resolve_attachment_title(
+                None,
+                generic_anchor,
+                pdf_url,
+                content_text=official_text,
+            )
+            == "THÔNG BÁO BẢNG PHÂN VỊ QUY ĐỔI ĐIỂM XÉT TUYỂN"
+        )
+
+    # 4. TikaClient.extract() falls back to pdf:docinfo:title when dc:title is absent
+    def docinfo_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "X-TIKA:content": official_text,
+                    "pdf:docinfo:title": "Thông báo phân vị từ PDF Info",
+                }
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(docinfo_handler)) as http_client:
+        tika = TikaClient(client=http_client)
+        doc = extract_attachment_document(
+            tika,
+            raw_bytes=b"%PDF-1.4 dummy",
+            doc_type="pdf",
+            url_or_filename=pdf_url,
+            anchor_text="Chi tiết bảng quy đổi xem TẠI ĐÂY",
+        )
+        assert doc.title_raw == "Thông báo phân vị từ PDF Info"

@@ -47,6 +47,7 @@ from crawler_nlp.spider import (
     SpiderStreamResult,
     SpooledAttachment,
     build_scrapy_settings,
+    extract_html_content,
     iter_spooled_items,
     run_spider_collect,
     run_spider_stream,
@@ -61,6 +62,7 @@ from crawler_nlp.url_utils import (
     detect_doc_type,
     extract_subdomain,
     is_allowed_hust_url,
+    is_crawler_trap,
 )
 
 
@@ -517,10 +519,20 @@ def test_request_fingerprinter_preserves_spa_hash_routes() -> None:
 
 
 def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
-    spider = HustSpider(settings=CrawlerSettings())
-    thin_url = "https://hust.edu.vn/spa-page"
+    spider = HustSpider(settings=CrawlerSettings(spa_domains=("spa.hust.edu.vn",)))
     thin_html = b"<html><head><title>SPA Shell</title></head><body><div id='app'>Loading</div></body></html>"
 
+    # Non-SPA host with thin HTML must NOT open Playwright and must emit gone
+    non_spa_url = "https://hust.edu.vn/thin-non-spa"
+    non_spa_req = Request(non_spa_url, meta={"handle_httpstatus_all": True})
+    non_spa_resp = HtmlResponse(url=non_spa_url, request=non_spa_req, body=thin_html, encoding="utf-8", status=200)
+    non_spa_out = list(spider.parse(non_spa_resp))
+    assert len(non_spa_out) == 1
+    assert isinstance(non_spa_out[0], CrawlStatusEvent)
+    assert non_spa_out[0].event_type == "gone"
+
+    # Explicit SPA host with thin HTML retries once via Playwright
+    thin_url = "https://spa.hust.edu.vn/spa-page"
     req1 = Request(thin_url, meta={"handle_httpstatus_all": True})
     resp1 = HtmlResponse(url=thin_url, request=req1, body=thin_html, encoding="utf-8", status=200)
     out1 = list(spider.parse(resp1))
@@ -533,7 +545,7 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     assert retry_req.dont_filter is True
     assert b"If-None-Match" not in retry_req.headers
 
-    # Even if Playwright still renders < 200 chars, it must emit payload and NOT retry again
+    # Even if Playwright still renders < 60 chars, it must emit gone (not junk payload) and NOT retry again
     resp2 = HtmlResponse(
         url=thin_url,
         request=retry_req,
@@ -543,8 +555,8 @@ def test_spider_playwright_thin_html_fallback_and_safe_error_recovery() -> None:
     )
     out2 = list(spider.parse(resp2))
     assert len(out2) == 1
-    assert isinstance(out2[0], CrawledPagePayload)
-    assert out2[0].title_raw == "SPA Shell"
+    assert isinstance(out2[0], CrawlStatusEvent)
+    assert out2[0].event_type == "gone"
 
     # If Playwright crashes/cannot start during fallback retry, recover static payload safely
     assert list(spider.handle_error(Failure(RuntimeError("No request")))) == []
@@ -1319,3 +1331,276 @@ def test_hust_ssl_fallback_only_for_hust_domains_and_dynamic_context_factory(
     capped_spider._subdomain_page_counts["soict.hust.edu.vn"] = 1
     assert capped_spider._build_request("https://soict.hust.edu.vn/p2") is None
     assert capped_spider._build_request("https://hust.edu.vn/p1") is not None
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for extraction quality, junk blocking, dates, origin_url, RAM
+# ---------------------------------------------------------------------------
+
+
+def test_extract_html_strips_boilerplate_and_unescapes_entities() -> None:
+    article_body = (
+        "Đại học Bách khoa Hà Nội công bố thông tin tuyển sinh &amp; học bổng "
+        "&quot;Tài năng trẻ&quot; năm 2026 dành cho tân sinh viên K71."
+    )
+    html = f"""
+    <html>
+      <head>
+        <title>Thông báo tuyển sinh &amp; học bổng &#39;2026&#39;</title>
+        <meta name="description" content="Tóm tắt về tuyển sinh &amp; học bổng." />
+      </head>
+      <body>
+        <a class="skip-link" href="#main">Skip to content</a>
+        <div class="topbar">Đăng nhập | Nhập từ khóa tìm kiếm</div>
+        <header><nav class="navbar">Trang chủ Giới thiệu Đào tạo</nav></header>
+        <div class="page-wrapper header-container">
+          <div class="breadcrumb">Trang chủ » Tin tức</div>
+          <aside class="sidebar">Menu phụ bên phải</aside>
+          <form class="search-form"><input placeholder="Tìm kiếm" /></form>
+          <main id="news-bodyhtml">
+            <article>
+              <p>Skip to content | Toggle navigation | Đăng nhập {article_body}</p>
+            </article>
+          </main>
+        </div>
+        <footer class="site-footer">Bản quyền thuộc ĐHBK Hà Nội</footer>
+        <script>var secret = "noise";</script>
+        <style>.hidden {{ display: none; }}</style>
+      </body>
+    </html>
+    """
+    extracted = extract_html_content(html, "https://hust.edu.vn/vi/news/tuyen-sinh-2026")
+    assert extracted.title_raw == "Thông báo tuyển sinh & học bổng '2026'"
+    assert extracted.sapo == "Tóm tắt về tuyển sinh & học bổng."
+    assert "tuyển sinh & học bổng" in extracted.content_raw
+    assert '"Tài năng trẻ"' in extracted.content_raw
+    for noise in (
+        "Skip to content",
+        "Toggle navigation",
+        "Đăng nhập",
+        "Menu phụ bên phải",
+        "Bản quyền thuộc ĐHBK Hà Nội",
+        "Trang chủ » Tin tức",
+        "var secret",
+    ):
+        assert noise not in extracted.content_raw
+
+
+def test_spider_blocks_3xx_429_5xx_soft404_undefined_and_thin_pages() -> None:
+    spider = HustSpider(settings=CrawlerSettings(spa_domains=("sv-ctt.hust.edu.vn",)))
+
+    # 3xx (other than 304) and 403 emit nothing
+    for status in (301, 302, 307, 403):
+        url = f"https://hust.edu.vn/redir-{status}"
+        resp = Response(url=url, status=status, request=Request(url))
+        assert list(spider.parse(resp)) == []
+
+    # 429, 408, 5xx emit transient_failure
+    for status in (408, 429, 500, 502, 503):
+        url = f"https://hust.edu.vn/err-{status}"
+        resp = Response(url=url, status=status, request=Request(url))
+        out = list(spider.parse(resp))
+        assert len(out) == 1
+        assert isinstance(out[0], CrawlStatusEvent)
+        assert out[0].event_type == "transient_failure"
+        assert out[0].http_status == status
+
+    # Soft-404 pages emit gone
+    soft404_html = (
+        "<html><head><title>404 Not Found</title></head>"
+        "<body><main><p>Error code: 404 - Page Not Found. Không tìm thấy trang bạn yêu cầu trên hệ thống.</p></main></body></html>"
+    ).encode("utf-8")
+    soft404_resp = HtmlResponse(
+        url="https://hust.edu.vn/missing-article",
+        status=200,
+        body=soft404_html,
+        encoding="utf-8",
+        request=Request("https://hust.edu.vn/missing-article"),
+    )
+    soft404_out = list(spider.parse(soft404_resp))
+    assert len(soft404_out) == 1
+    assert isinstance(soft404_out[0], CrawlStatusEvent)
+    assert soft404_out[0].event_type == "gone"
+
+    # URL ending in /undefined emits gone even if content is long
+    long_body = ("Đại học Bách khoa Hà Nội thông báo quan trọng về lịch học. " * 10).encode("utf-8")
+    undef_resp = HtmlResponse(
+        url="https://hust.edu.vn/uploads/undefined",
+        status=200,
+        body=b"<html><head><title>Ok</title></head><body><main><p>" + long_body + b"</p></main></body></html>",
+        encoding="utf-8",
+        request=Request("https://hust.edu.vn/uploads/undefined"),
+    )
+    undef_out = list(spider.parse(undef_resp))
+    assert len(undef_out) == 1
+    assert isinstance(undef_out[0], CrawlStatusEvent)
+    assert undef_out[0].event_type == "gone"
+
+    # Thin HTML (< 60 chars) on non-SPA host emits gone without Playwright retry
+    thin_resp = HtmlResponse(
+        url="https://hust.edu.vn/short-page",
+        status=200,
+        body="<html><head><title>Short</title></head><body><p>Ngắn gọn.</p></body></html>".encode("utf-8"),
+        encoding="utf-8",
+        request=Request("https://hust.edu.vn/short-page"),
+    )
+    thin_out = list(spider.parse(thin_resp))
+    assert len(thin_out) == 1
+    assert isinstance(thin_out[0], CrawlStatusEvent)
+    assert thin_out[0].event_type == "gone"
+
+
+def test_extract_published_at_nukeviet_wordpress_and_jsonld() -> None:
+    # 1. JSON-LD datePublished (@graph)
+    jsonld_html = """
+    <html><head>
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@graph":[{"@type":"Article","datePublished":"2026-03-15T10:00:00+07:00"}]}
+      </script>
+    </head><body><p>Nội dung bài viết JSON-LD đầy đủ.</p></body></html>
+    """
+    assert extract_html_content(jsonld_html, "https://hust.edu.vn/a").published_at == dt.datetime(
+        2026, 3, 15, 3, 0, 0, tzinfo=dt.timezone.utc
+    )
+
+    # 2. meta og:updated_time
+    meta_html = """
+    <html><head><meta property="og:updated_time" content="2026-04-20T08:30:00Z" /></head>
+    <body><p>Nội dung meta.</p></body></html>
+    """
+    assert extract_html_content(meta_html, "https://hust.edu.vn/b").published_at == dt.datetime(
+        2026, 4, 20, 8, 30, 0, tzinfo=dt.timezone.utc
+    )
+
+    # 3. NukeViet .time class with dd/mm/yyyy HH:MM (UTC+7 -> UTC)
+    nv_html = """
+    <html><body>
+      <div class="time">Thứ ba, 15/08/2026 14:30</div>
+      <div id="news-bodyhtml">Nội dung bài viết NukeViet.</div>
+    </body></html>
+    """
+    assert extract_html_content(nv_html, "https://hust.edu.vn/c").published_at == dt.datetime(
+        2026, 8, 15, 7, 30, 0, tzinfo=dt.timezone.utc
+    )
+
+    # 4. WordPress .entry-date with dd-mm-yyyy
+    wp_html = """
+    <html><body>
+      <span class="entry-date">05-09-2026</span>
+      <div class="entry-content">Nội dung bài viết WordPress.</div>
+    </body></html>
+    """
+    assert extract_html_content(wp_html, "https://soict.hust.edu.vn/d").published_at == dt.datetime(
+        2026, 9, 5, 0, 0, 0, tzinfo=dt.timezone.utc
+    ) - dt.timedelta(hours=7)
+
+    # 5. Out-of-range year ignored
+    bad_year_html = """
+    <html><body><span class="date">01/01/1995</span><p>Old</p></body></html>
+    """
+    assert extract_html_content(bad_year_html, "https://hust.edu.vn/e").published_at is None
+
+
+def test_origin_url_propagated_across_redirect_and_serialization(tmp_path: Path) -> None:
+    # 1. Backward compatibility: legacy JSON missing origin_url deserializes to None
+    legacy_page_json = {
+        "kind": "page",
+        "doc_id": "abc",
+        "canonical_url": "https://hust.edu.vn/new",
+        "subdomain": "hust.edu.vn",
+        "doc_type": "html",
+        "title_raw": "T",
+        "content_raw": "C",
+        "content_hash": "h",
+        "http_status": 200,
+    }
+    assert deserialize_crawl_item(legacy_page_json).origin_url is None
+
+    # 2. Roundtrip preserves origin_url on all 3 models
+    page = CrawledPagePayload(
+        doc_id="d1",
+        canonical_url="https://hust.edu.vn/new",
+        subdomain="hust.edu.vn",
+        doc_type="html",
+        title_raw="T",
+        content_raw="C",
+        content_hash="h",
+        origin_url="https://hust.edu.vn/old",
+    )
+    assert deserialize_crawl_item(serialize_crawl_item(page)).origin_url == "https://hust.edu.vn/old"
+
+    att = AttachmentDownloadPayload(
+        doc_id="d2",
+        canonical_url="https://hust.edu.vn/files/new.pdf",
+        subdomain="hust.edu.vn",
+        doc_type="pdf",
+        filename="new.pdf",
+        anchor_text="PDF",
+        raw_bytes=b"%PDF-1.4",
+        origin_url="https://hust.edu.vn/files/old.pdf",
+    )
+    assert deserialize_crawl_item(serialize_crawl_item(att)).origin_url == "https://hust.edu.vn/files/old.pdf"
+
+    ev = CrawlStatusEvent(
+        doc_id="d3",
+        canonical_url="https://hust.edu.vn/gone-new",
+        http_status=404,
+        event_type="gone",
+        origin_url="https://hust.edu.vn/gone-old",
+    )
+    assert deserialize_crawl_item(serialize_crawl_item(ev)).origin_url == "https://hust.edu.vn/gone-old"
+
+    # 3. Spider propagates origin_url from redirect_urls[0]
+    spider = HustSpider(settings=CrawlerSettings())
+    long_text = "Đại học Bách khoa Hà Nội thông báo tuyển sinh đại học chính quy năm 2026. " * 4
+    req = Request(
+        "https://hust.edu.vn/vi/new-url",
+        meta={"redirect_urls": ["https://hust.edu.vn/vi/old-url"]},
+    )
+    resp = HtmlResponse(
+        url="https://hust.edu.vn/vi/new-url",
+        status=200,
+        body=f"<html><head><title>Tin mới</title></head><body><main><p>{long_text}</p></main></body></html>".encode("utf-8"),
+        encoding="utf-8",
+        request=req,
+    )
+    out = list(spider.parse(resp))
+    assert isinstance(out[0], CrawledPagePayload)
+    assert out[0].origin_url == "https://hust.edu.vn/vi/old-url"
+
+    # 4. SpooledAttachment preserves origin_url
+    spool_file = tmp_path / "att.pdf"
+    spool_file.write_bytes(b"%PDF-1.4 ok")
+    spooled = SpooledAttachment(
+        doc_id="d4",
+        canonical_url="https://hust.edu.vn/new.pdf",
+        subdomain="hust.edu.vn",
+        doc_type="pdf",
+        filename="new.pdf",
+        anchor_text="PDF",
+        spool_path=spool_file,
+        origin_url="https://hust.edu.vn/old.pdf",
+    )
+    assert spooled.to_payload().origin_url == "https://hust.edu.vn/old.pdf"
+
+
+def test_build_scrapy_settings_playwright_ram_caps() -> None:
+    cfg = build_scrapy_settings(CrawlerSettings(), enable_playwright=True)
+    assert cfg["PLAYWRIGHT_MAX_CONTEXTS"] == 1
+    assert cfg["PLAYWRIGHT_MAX_PAGES_PER_CONTEXT"] == 2
+    launch_args = cfg["PLAYWRIGHT_LAUNCH_OPTIONS"]["args"]
+    assert "--disable-dev-shm-usage" in launch_args
+    assert "--no-sandbox" in launch_args
+
+
+def test_url_utils_blocks_junk_urls() -> None:
+    for junk in (
+        "https://hust.edu.vn/vi/undefined",
+        "https://hust.edu.vn/vi/undefined/",
+        "https://hust.edu.vn/RELEASE-NOTES.txt",
+        "https://soict.hust.edu.vn/docs/release-notes.txt",
+        "https://hust.edu.vn/login",
+        "https://ctt.hust.edu.vn/Account/Login.aspx",
+        "https://ctt.hust.edu.vn/account/login.aspx",
+    ):
+        assert is_crawler_trap(junk) is True, f"Expected junk URL to be blocked: {junk}"
