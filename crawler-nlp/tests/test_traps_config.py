@@ -16,6 +16,7 @@ from crawler_nlp.url_utils import (
     detect_doc_type,
     is_allowed_hust_url,
     is_crawler_trap,
+    is_hub_url,
 )
 
 
@@ -116,6 +117,20 @@ from crawler_nlp.url_utils import (
         "https://hust.edu.vn/foo/bar/foo/bar",
         "https://hust.edu.vn/vi/foo/bar/foo/bar/baz",
         "https://hust.edu.vn/1/2/3/4/5/6/7/8/9/10/11",
+        # Category / tag / author / archive / search / portal / default Tomcat docs
+        "https://bkcs.hust.edu.vn/author/bkcs",
+        "https://soict.hust.edu.vn/category/tin-tuc",
+        "https://soict.hust.edu.vn/tag/ai",
+        "https://hust.edu.vn/archive/2025",
+        "https://libopac.hust.edu.vn/search",
+        "https://libopac.hust.edu.vn/search*vie/X",
+        "https://exam.soict.hust.edu.vn/course/index.php",
+        "https://exam.soict.hust.edu.vn/course/index.php?categoryid=13",
+        "https://congdoan-meta.hust.edu.vn/dang-ky-dich-vu",
+        "https://congdoan-meta.hust.edu.vn/thong-tin-ca-nhan",
+        "https://apcat.hust.edu.vn/?p=341",
+        "https://csvc.hust.edu.vn/docs",
+        "https://csvc.hust.edu.vn/docs/index.html",
     ],
 )
 def test_is_crawler_trap_blocks_known_traps(url: str) -> None:
@@ -149,10 +164,34 @@ def test_is_crawler_trap_blocks_known_traps(url: str) -> None:
         "https://hust.edu.vn/list?a=1&b=2&c=3&d=4&e=5",
         "https://hust.edu.vn/tin-tuc/tin-tuc/bai-viet.html",
         "https://hust.edu.vn/1/2/3/4/5/6/7/8/9/10",
+        "https://csvc.hust.edu.vn/",
+        "https://act.hust.edu.vn/en/research/research-products/abc-30.html",
     ],
 )
 def test_is_crawler_trap_allows_valid_hust_urls(url: str) -> None:
     assert is_crawler_trap(url) is False
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://hust.edu.vn", True),
+        ("https://hust.edu.vn/", True),
+        ("https://fed.hust.edu.vn/vi", True),
+        ("https://fed.hust.edu.vn/vi/", True),
+        ("https://act.hust.edu.vn/en", True),
+        ("https://act.hust.edu.vn/en/", True),
+        ("https://ts.hust.edu.vn/index.html", True),
+        ("https://ts.hust.edu.vn/index.php", True),
+        ("https://ts.hust.edu.vn/?p=341", False),
+        ("https://sv-ctt.hust.edu.vn/#/thong-bao", False),
+        ("https://soict.hust.edu.vn/vi/news/bai-viet-1.html", False),
+        ("https://hust.edu.vn/uploads/quy-dinh.pdf", False),
+        ("", False),
+    ],
+)
+def test_is_hub_url(url: str, expected: bool) -> None:
+    assert is_hub_url(url) is expected
 
 
 def test_is_crawler_trap_length_boundary() -> None:

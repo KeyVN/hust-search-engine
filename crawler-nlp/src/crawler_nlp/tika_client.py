@@ -137,7 +137,40 @@ _ADMIN_TITLE_LABELS: frozenset[str] = frozenset(
     }
 )
 _GENERIC_TITLE_VALUES: frozenset[str] = frozenset(
-    {"untitled", "document", "microsoft word", "new document", "none", "null"}
+    {
+        "untitled",
+        "document",
+        "document1",
+        "microsoft word",
+        "microsoft excel",
+        "microsoft powerpoint",
+        "powerpoint presentation",
+        "presentation",
+        "presentation1",
+        "slide",
+        "slide 1",
+        "new document",
+        "new presentation",
+        "workbook",
+        "book1",
+        "sheet1",
+        "none",
+        "null",
+        "no title",
+        "default",
+    }
+)
+_GENERIC_TITLE_RE = re.compile(
+    r"^(?:"
+    r"microsoft\s+(?:word|excel|powerpoint)(?:\s*[-–—:].*)?|"
+    r"(?:slide|page|sheet|book|document|presentation|untitled)\s*#?\d+|"
+    r"(?:tmp|temp)[_\-]?[a-z0-9._-]*|"
+    r"~\$.*|"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\.[a-z0-9]{1,5})?|"
+    r"[0-9a-f]{16,}(?:\.[a-z0-9]{1,5})?|"
+    r"(?:doc|file|scan|img|image|att|attachment)[_\-]?\d+(?:\.[a-z0-9]{1,5})?"
+    r")$",
+    re.IGNORECASE,
 )
 
 
@@ -148,6 +181,8 @@ def _is_meaningful_title(text: str | None) -> bool:
     if not normalized or len(normalized) < 3:
         return False
     if normalized.casefold() in _GENERIC_TITLE_VALUES:
+        return False
+    if _GENERIC_TITLE_RE.fullmatch(normalized):
         return False
     return True
 
@@ -188,6 +223,8 @@ def _extract_title_from_tika_text(content_text: str | None) -> str | None:
         if len(line) < 6:
             continue
         if _is_admin_boilerplate_line(line):
+            continue
+        if not _is_meaningful_title(line):
             continue
         meaningful_lines.append(line)
         if len(meaningful_lines) >= 2:

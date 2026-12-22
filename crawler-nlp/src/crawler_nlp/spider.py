@@ -67,6 +67,7 @@ from crawler_nlp.url_utils import (
     extract_subdomain,
     is_allowed_hust_url,
     is_crawler_trap,
+    is_hub_url,
     is_ssl_certificate_error,
 )
 
@@ -92,7 +93,8 @@ _BOILERPLATE_ATTR_RE = re.compile(
     r"(?:^|[\s_-])(?:menu|navbar|nav-bar|navigation|breadcrumb|breadcrumbs|sidebar|side-bar|"
     r"searchform|search-form|searchbox|search-box|site-search|login|signin|sign-in|"
     r"skip-link|skip-to-content|skiplink|topbar|top-bar|site-header|site-footer|"
-    r"page-header|page-footer|main-header|main-footer|main-nav|main-menu|footer|header)(?:$|[\s_-])",
+    r"page-header|page-footer|main-header|main-footer|main-nav|main-menu|footer|header|"
+    r"related-news|related-posts|other-news|post-rating|article-rating)(?:$|[\s_-])",
     re.IGNORECASE,
 )
 _MAIN_CONTENT_SELECTORS: tuple[str, ...] = (
@@ -110,16 +112,33 @@ _MAIN_CONTENT_SELECTORS: tuple[str, ...] = (
     ".news-content",
 )
 _LEADING_BOILERPLATE_RE = re.compile(
-    r"^(?:skip\s+to\s+content|toggle\s+navigation|nhập\s+từ\s+khóa\s+tìm\s+kiếm|đăng\s+nhập)[\s|»\-–—:•]*",
+    r"^(?:skip\s+to\s+(?:main\s+)?content|toggle\s+navigation|nhập\s+từ\s+khóa\s+tìm\s+kiếm|đăng\s+nhập)[\s|»\-–—:•]*",
     re.IGNORECASE,
 )
-_MIN_EXTRACTED_CONTENT_CHARS = 60
+_TRAILING_BOILERPLATE_RE = re.compile(
+    r"(?:\s*(?:đánh\s+giá\s+bài\s+viết(?:\s+xem\s+thêm)?|bài\s+viết\s+liên\s+quan|tin\s+liên\s+quan|các\s+tin\s+khác)\b[\s\S]*$|"
+    r"\s*xem\s+thêm(?:\s*[:»…]|\s+\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}\b)[\s\S]*$|"
+    r"\s*xem\s+thêm\s*[»….]*$)",
+    re.IGNORECASE,
+)
+_MIN_MAIN_SELECTOR_CHARS = 60
+_MIN_EXTRACTED_CONTENT_CHARS = 150
 _SOFT_404_TITLE_RE = re.compile(
-    r"(?:page\s+not\s+found|error\s+code\s*:\s*404|404\s+not\s+found|không\s+tìm\s+thấy\s+trang)",
+    r"(?:^\s*404\s*$|page\s+not\s+found|error\s+code\s*:\s*404|404\s+not\s+found|"
+    r"không\s+tìm\s+thấy\s+trang|account\s+suspended|"
+    r"apache\s+tomcat.*documentation\s+index)",
     re.IGNORECASE,
 )
 _SOFT_404_CONTENT_RE = re.compile(
-    r"(?:page\s+not\s+found|error\s+code\s*:\s*404|404\s+not\s+found|không\s+tìm\s+thấy\s+trang)",
+    r"(?:page\s+not\s+found|error\s+code\s*:\s*404|404\s+not\s+found|"
+    r"không\s+tìm\s+thấy\s+trang|account\s+suspended|"
+    r"tên\s+miền\s+của\s+bạn\s+đã\s+được\s+trỏ\s+thành\s+công|"
+    r"it\s+seems\s+we\s+can['’]t\s+find\s+what\s+you['’]re\s+looking\s+for)",
+    re.IGNORECASE,
+)
+_JUNK_INFRA_CONTENT_RE = re.compile(
+    r"(?:apache\s+tomcat.*documentation\s+index|"
+    r"documentation\s+bundle\s+for\s+the\s+apache\s+tomcat)",
     re.IGNORECASE,
 )
 _SOFT_404_MAX_CONTENT_CHARS = 500
@@ -315,6 +334,8 @@ def _is_undefined_url(url: str) -> bool:
 
 def _is_soft_404(title_raw: str, content_raw: str) -> bool:
     if title_raw and _SOFT_404_TITLE_RE.search(title_raw):
+        return True
+    if content_raw and _JUNK_INFRA_CONTENT_RE.search(content_raw):
         return True
     if content_raw and len(content_raw) < _SOFT_404_MAX_CONTENT_CHARS and _SOFT_404_CONTENT_RE.search(content_raw):
         return True
@@ -656,6 +677,13 @@ def _strip_leading_boilerplate(text: str) -> str:
         cleaned = updated
 
 
+def _strip_trailing_boilerplate(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    return _TRAILING_BOILERPLATE_RE.sub("", cleaned).strip()
+
+
 def _extract_main_text(soup: BeautifulSoup) -> str:
     best_main = ""
     for selector in _MAIN_CONTENT_SELECTORS:
@@ -663,7 +691,7 @@ def _extract_main_text(soup: BeautifulSoup) -> str:
             if not isinstance(node, Tag) or node.decomposed or node.attrs is None:
                 continue
             candidate = " ".join(node.get_text(" ", strip=True).split())
-            if len(candidate) >= _MIN_EXTRACTED_CONTENT_CHARS and len(candidate) > len(best_main):
+            if len(candidate) >= _MIN_MAIN_SELECTOR_CHARS and len(candidate) > len(best_main):
                 best_main = candidate
     if best_main:
         return best_main
@@ -781,11 +809,17 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
             node.decompose()
 
     sapo = _extract_sapo_from_soup(soup)
-    sapo = unicodedata.normalize("NFC", " ".join(html_lib.unescape(sapo).split())) if sapo else ""
+    if sapo:
+        sapo = _strip_trailing_boilerplate(
+            _strip_leading_boilerplate(" ".join(html_lib.unescape(sapo).split()))
+        )
+        sapo = unicodedata.normalize("NFC", sapo)
+    else:
+        sapo = ""
 
     raw_text = _extract_main_text(soup)
     raw_text = html_lib.unescape(raw_text)
-    raw_text = _strip_leading_boilerplate(" ".join(raw_text.split()))
+    raw_text = _strip_trailing_boilerplate(_strip_leading_boilerplate(" ".join(raw_text.split())))
     content_raw = unicodedata.normalize("NFC", raw_text)
 
     return ExtractedHtml(
@@ -1558,6 +1592,9 @@ class HustSpider(scrapy.Spider):
                 last_modified=last_modified,
                 skip_reason="thin_content",
             )
+            if is_hub_url(canonical_url) and self.crawler_settings.max_depth != 0:
+                for child_req in self._yield_child_links(extracted.links):
+                    yield child_req
             return
 
         yield self._emit(payload)
@@ -1739,7 +1776,7 @@ def build_scrapy_settings(
         "AUTOTHROTTLE_START_DELAY": autothrottle_start_delay,
         "AUTOTHROTTLE_MAX_DELAY": 10.0,
         "AUTOTHROTTLE_TARGET_CONCURRENCY": float(per_domain_concurrent),
-        "DOWNLOAD_TIMEOUT": 30,
+        "DOWNLOAD_TIMEOUT": 15,
         "RETRY_TIMES": 1,
         "HTTPERROR_ALLOWED_CODES": list(_ALLOWED_HTTP_STATUS_CODES),
         "REDIRECT_ENABLED": True,
@@ -1772,7 +1809,7 @@ def build_scrapy_settings(
             "headless": True,
             "args": ["--disable-dev-shm-usage", "--no-sandbox"],
         }
-        scrapy_settings["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"] = 30000
+        scrapy_settings["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"] = 18000
         scrapy_settings["PLAYWRIGHT_ABORT_REQUEST"] = (
             "crawler_nlp.spider.should_abort_playwright_request"
         )

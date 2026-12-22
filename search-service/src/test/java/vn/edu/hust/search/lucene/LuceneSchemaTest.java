@@ -132,4 +132,34 @@ class LuceneSchemaTest {
                 .containsEntry("content", 1.0f)
                 .containsEntry("content_ascii", 0.4f);
     }
+
+    @Test
+    void detectsHubUrlsAndStoresIsHubField() {
+        assertThat(LuceneSchema.isHubUrl("https://hust.edu.vn")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://hust.edu.vn/")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://fed.hust.edu.vn/vi")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://fed.hust.edu.vn/vi/")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://act.hust.edu.vn/en")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://act.hust.edu.vn/en/")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://ts.hust.edu.vn/index.html")).isTrue();
+        assertThat(LuceneSchema.isHubUrl("https://ts.hust.edu.vn/index.php")).isTrue();
+
+        assertThat(LuceneSchema.isHubUrl("https://ts.hust.edu.vn/tin-tuc/thong-bao")).isFalse();
+        assertThat(LuceneSchema.isHubUrl("https://soict.hust.edu.vn/uploads/quy-dinh.pdf")).isFalse();
+        assertThat(LuceneSchema.isHubUrl("https://sv-ctt.hust.edu.vn/#/thong-bao")).isFalse();
+        assertThat(LuceneSchema.isHubUrl("https://apcat.hust.edu.vn/?p=341")).isFalse();
+
+        BatchDocumentItem hubItem = new BatchDocumentItem(
+                "doc-hub", "https://fed.hust.edu.vn/", "fed.hust.edu.vn", "html",
+                "Khoa KH&CNGD", "khoa", "khoa", "Nội dung", "nội dung", "noi dung",
+                false, 1700000000000L, 1700000100000L
+        );
+        BatchDocumentItem articleItem = new BatchDocumentItem(
+                "doc-art", "https://fed.hust.edu.vn/vi/news/bai-1.html", "fed.hust.edu.vn", "html",
+                "Bài 1", "bài 1", "bai 1", "Nội dung", "nội dung", "noi dung",
+                false, 1700000000000L, 1700000100000L
+        );
+        assertThat(LuceneSchema.toLuceneDocument(hubItem).get(LuceneSchema.IS_HUB)).isEqualTo("true");
+        assertThat(LuceneSchema.toLuceneDocument(articleItem).get(LuceneSchema.IS_HUB)).isEqualTo("false");
+    }
 }

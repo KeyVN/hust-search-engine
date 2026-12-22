@@ -977,6 +977,8 @@ def test_run_spider_collect_e2e_repeated_cycles_robots_priorities_and_events() -
         assert default_cfg["AUTOTHROTTLE_START_DELAY"] == 1.0
         assert default_cfg["AUTOTHROTTLE_MAX_DELAY"] == 10.0
         assert default_cfg["AUTOTHROTTLE_TARGET_CONCURRENCY"] == 3.0
+        assert default_cfg["DOWNLOAD_TIMEOUT"] == 15
+        assert default_cfg["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"] == 18000
         assert (
             default_cfg["SCHEDULER_PRIORITY_QUEUE"]
             == "scrapy.pqueues.DownloaderAwarePriorityQueue"
@@ -1848,3 +1850,110 @@ def test_spider_follows_301_and_308_trailing_slash_redirects_and_blocks_offscope
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_soft_404_extended_patterns_and_tomcat_docs() -> None:
+    spider = HustSpider(settings=CrawlerSettings(max_depth=2))
+
+    cases = [
+        (
+            "https://bulletin.hust.edu.vn/",
+            "Account Suspended",
+            "This Account has been suspended. Please contact your hosting provider.",
+        ),
+        (
+            "https://tsngoaingu.hust.edu.vn/",
+            "404",
+            "Tên miền của bạn đã được trỏ thành công! Vui lòng xuất bản Landing Page với tên miền trên.",
+        ),
+        (
+            "https://bkcs.hust.edu.vn/missing",
+            "bkcs",
+            "It seems we can’t find what you’re looking for. Perhaps searching can help.",
+        ),
+        (
+            "https://bkcs.hust.edu.vn/missing-straight",
+            "bkcs",
+            "It seems we can't find what you're looking for. Perhaps searching can help.",
+        ),
+        (
+            "https://misc.hust.edu.vn/manual",
+            "Apache Tomcat 10 (10.1.55) - Documentation Index",
+            "This is the top-level entry point of the documentation bundle for the Apache Tomcat Servlet/JSP container. "
+            + ("Details about Tomcat configuration. " * 25),
+        ),
+    ]
+    for url, title, body in cases:
+        html = (
+            f"<html><head><title>{title}</title></head>"
+            f"<body><main><p>{body}</p><a href='/child-page'>Child</a></main></body></html>"
+        ).encode("utf-8")
+        resp = HtmlResponse(url=url, status=200, body=html, encoding="utf-8", request=Request(url))
+        out = list(spider.parse(resp))
+        assert len(out) == 1, f"Soft-404 should not yield child links: {url}"
+        assert isinstance(out[0], CrawlStatusEvent)
+        assert out[0].event_type == "skipped"
+        assert out[0].skip_reason == "soft_404"
+
+
+def test_thin_content_150_threshold_keeps_hub_outlinks_only() -> None:
+    spider = HustSpider(settings=CrawlerSettings(max_depth=2))
+    short_100 = "Thông tin tóm tắt ngắn gọn về hội thảo khoa học tại Đại học Bách khoa Hà Nội năm 2026."
+    assert 60 <= len(short_100) < 150
+
+    non_hub_html = (
+        f"<html><head><title>Short Article</title></head>"
+        f"<body><main><p>{short_100}</p><a href='/other-page'>Other</a></main></body></html>"
+    ).encode("utf-8")
+    non_hub_resp = HtmlResponse(
+        url="https://fami.hust.edu.vn/news/short-article",
+        status=200,
+        body=non_hub_html,
+        encoding="utf-8",
+        request=Request("https://fami.hust.edu.vn/news/short-article"),
+    )
+    non_hub_out = list(spider.parse(non_hub_resp))
+    assert len(non_hub_out) == 1
+    assert isinstance(non_hub_out[0], CrawlStatusEvent)
+    assert non_hub_out[0].skip_reason == "thin_content"
+
+    hub_html = (
+        f"<html><head><title>Home | SRL-FED</title></head>"
+        f"<body><main><p>{short_100}</p><a href='/vi/news/bai-viet-dai.html'>Bài viết</a></main></body></html>"
+    ).encode("utf-8")
+    hub_resp = HtmlResponse(
+        url="https://srl-fed.hust.edu.vn/",
+        status=200,
+        body=hub_html,
+        encoding="utf-8",
+        request=Request("https://srl-fed.hust.edu.vn/"),
+    )
+    hub_out = list(spider.parse(hub_resp))
+    assert isinstance(hub_out[0], CrawlStatusEvent)
+    assert hub_out[0].skip_reason == "thin_content"
+    child_reqs = [item for item in hub_out[1:] if isinstance(item, Request)]
+    assert [req.url for req in child_reqs] == ["https://srl-fed.hust.edu.vn/vi/news/bai-viet-dai.html"]
+
+
+def test_extract_html_strips_skip_to_main_and_trailing_rating_blocks() -> None:
+    html = """
+    <html>
+      <head>
+        <title>Weighted composition operators</title>
+        <meta name="description" content="Skip to main content Tóm tắt nghiên cứu toán học. Đánh giá bài viết Xem thêm 18/03/2024. Bài cũ" />
+      </head>
+      <body>
+        <main>
+          <p>Skip to main content Weighted composition operators on harmonic Fock spaces are studied in detail for Banach spaces. Đánh giá bài viết Xem thêm 18/03/2024. Regularized dynamics for monotone inverse variational inequalities</p>
+        </main>
+      </body>
+    </html>
+    """
+    extracted = extract_html_content(html, "https://fami.hust.edu.vn/publication/wco")
+    assert "Skip to main content" not in extracted.content_raw
+    assert "Đánh giá bài viết" not in extracted.content_raw
+    assert "Regularized dynamics" not in extracted.content_raw
+    assert "Weighted composition operators on harmonic Fock spaces" in extracted.content_raw
+    assert "Skip to main content" not in extracted.sapo
+    assert "Đánh giá bài viết" not in extracted.sapo
+    assert extracted.sapo == "Tóm tắt nghiên cứu toán học."

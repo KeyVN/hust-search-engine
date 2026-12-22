@@ -641,3 +641,44 @@ def test_resolve_attachment_title_joins_standalone_admin_label_with_next_line() 
         resolve_attachment_title(None, "", pdf_url, content_text=label_only_text)
         == "HƯỚNG DẪN"
     )
+
+
+def test_tika_ignores_office_default_and_temp_titles() -> None:
+    pptx_url = "https://apcat.hust.edu.vn/wp-content/uploads/2025/03/Poster-A0-Template.pptx"
+    slide_text = "PowerPoint Presentation\nThe Scientific Poster Template for ISSC 2025\nAbstract\n"
+
+    for junk_title in (
+        "PowerPoint Presentation",
+        "Microsoft Word",
+        "Microsoft Word - temp_report.docx",
+        "Slide 1",
+        "Untitled",
+        "tmp_1234.pdf",
+        "~$draft.docx",
+        "123e4567-e89b-12d3-a456-426614174000.pdf",
+    ):
+        assert (
+            resolve_attachment_title(junk_title, "", pptx_url, content_text=slide_text)
+            == "The Scientific Poster Template for ISSC 2025"
+        )
+
+    def pptx_handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "X-TIKA:content": slide_text,
+                    "dc:title": "PowerPoint Presentation",
+                }
+            ],
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(pptx_handler)) as http_client:
+        tika = TikaClient(client=http_client)
+        doc = extract_attachment_document(
+            tika,
+            raw_bytes=b"PK\x03\x04dummy",
+            doc_type="pptx",
+            url_or_filename=pptx_url,
+        )
+        assert doc.title_raw == "The Scientific Poster Template for ISSC 2025"

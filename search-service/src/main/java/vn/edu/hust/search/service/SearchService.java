@@ -11,6 +11,7 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
@@ -57,6 +58,7 @@ public class SearchService {
     private static final float BOOST_CONTENT = 1.0f;
     private static final float BOOST_CONTENT_ASCII = 0.4f;
     private static final float BOOST_SYNONYM = 0.5f;
+    private static final float BOOST_NON_HUB = 4.0f;
     private static final Map<String, Float> FIELD_BOOSTS = createFieldBoosts();
 
     private final LuceneIndexService indexService;
@@ -105,10 +107,12 @@ public class SearchService {
                 ? synonymService.expandSynonyms(queryTokens)
                 : List.of();
 
+        boolean hasQueryTerms = !queryTokens.isEmpty() || !asciiTokens.isEmpty();
         Query baseTextQuery = buildTextQueryWithSynonyms(queryTokens, asciiTokens, expandedSynonyms);
-        Query pass1Query = applyFilters(baseTextQuery, subdomain, docType, fromDate, toDate);
+        Query rankedPass1 = applyHubPreference(baseTextQuery, hasQueryTerms);
+        Query pass1Query = applyFilters(rankedPass1, subdomain, docType, fromDate, toDate);
 
-        boolean runPrf = usePrf && (!queryTokens.isEmpty() || !asciiTokens.isEmpty());
+        boolean runPrf = usePrf && hasQueryTerms;
         int safeK = prfService.clampK(prfK);
         int safeM = prfService.clampM(prfM);
 
@@ -132,7 +136,8 @@ public class SearchService {
                 }
                 if (!prfTerms.isEmpty()) {
                     Query pass2TextQuery = appendPrfTerms(baseTextQuery, prfTerms);
-                    Query pass2Query = applyFilters(pass2TextQuery, subdomain, docType, fromDate, toDate);
+                    Query rankedPass2 = applyHubPreference(pass2TextQuery, hasQueryTerms);
+                    Query pass2Query = applyFilters(rankedPass2, subdomain, docType, fromDate, toDate);
                     finalTopDocs = searcher.search(pass2Query, fetchCount);
                 } else {
                     finalTopDocs = searcher.search(pass1Query, fetchCount);
@@ -325,6 +330,20 @@ public class SearchService {
             }
         }
         return new BoostQuery(fieldQuery.build(), boost);
+    }
+
+    protected Query applyHubPreference(Query textQuery, boolean hasQueryTerms) {
+        if (!hasQueryTerms) {
+            return textQuery;
+        }
+        BooleanQuery.Builder ranked = new BooleanQuery.Builder();
+        ranked.add(textQuery, BooleanClause.Occur.MUST);
+        Query nonHubBonus = new BoostQuery(
+                new ConstantScoreQuery(new TermQuery(new Term(LuceneSchema.IS_HUB, "false"))),
+                BOOST_NON_HUB
+        );
+        ranked.add(nonHubBonus, BooleanClause.Occur.SHOULD);
+        return ranked.build();
     }
 
     protected Query applyFilters(Query textQuery, String subdomain, String docType, String fromDate, String toDate) {

@@ -430,6 +430,21 @@ _TRAP_PRINT_SHARE_SEGMENTS: frozenset[str] = frozenset({"print", "share", "share
 _TRAP_PRINT_SHARE_SCRIPT_STEMS: frozenset[str] = frozenset({"print", "share", "sharer"})
 _TRAP_PRINT_SHARE_QUERY_KEYS: frozenset[str] = frozenset({"print", "share", "replytocom"})
 _TRAP_SEARCH_QUERY_KEYS: frozenset[str] = frozenset({"q", "s", "search", "keyword", "tukhoa"})
+_TRAP_JUNK_PATH_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "author",
+        "category",
+        "tag",
+        "archive",
+        "search",
+        "dang-ky-dich-vu",
+        "thong-tin-ca-nhan",
+    }
+)
+_TRAP_JUNK_QUERY_KEYS: frozenset[str] = frozenset({"categoryid"})
+_HUB_PATHS: frozenset[str] = frozenset(
+    {"", "/", "/vi", "/vi/", "/en", "/en/", "/index.html", "/index.php"}
+)
 _TRAP_SORT_FILTER_STRICT_KEYS: frozenset[str] = frozenset({"sort", "orderby", "filter", "facet"})
 _TRAP_SORT_FILTER_GROUP_KEYS: frozenset[str] = frozenset(
     {"sort", "order", "orderby", "dir", "filter", "facet", "limit", "per_page"}
@@ -505,6 +520,8 @@ def _is_trap_path_and_query(path: str, query: str) -> bool:
             return True
         if seg in _TRAP_AUTH_SEGMENTS or seg in _TRAP_PRINT_SHARE_SEGMENTS:
             return True
+        if seg in _TRAP_JUNK_PATH_SEGMENTS or seg.startswith("search*"):
+            return True
         if "." in seg:
             stem, ext = seg.rsplit(".", 1)
             if ext in _TRAP_AUTH_SCRIPT_EXTS and stem in _TRAP_AUTH_SCRIPT_STEMS:
@@ -515,6 +532,8 @@ def _is_trap_path_and_query(path: str, query: str) -> bool:
         if idx + 1 < len(segments):
             nxt = segments[idx + 1]
             if seg == "events" and nxt in _TRAP_EVENTS_VIEW_SEGMENTS:
+                return True
+            if seg == "course" and nxt == "index.php":
                 return True
             if seg in {"page", "paged"} and _TRAP_DIGITS_RE.fullmatch(nxt):
                 if int(nxt) > _TRAP_MAX_PAGE_NUMBER:
@@ -561,6 +580,10 @@ def _is_trap_path_and_query(path: str, query: str) -> bool:
         return True
 
     if query_keys & _TRAP_SEARCH_QUERY_KEYS:
+        return True
+    if query_keys & _TRAP_JUNK_QUERY_KEYS:
+        return True
+    if (not segments or segments == ["index.php"]) and "p" in query_keys:
         return True
     if query_keys & _TRAP_SORT_FILTER_STRICT_KEYS:
         return True
@@ -713,6 +736,22 @@ def is_technical_subdomain(hostname: str) -> bool:
     return False
 
 
+def is_hub_url(url: str) -> bool:
+    """Return True when URL points to a root/homepage hub path without query or SPA route."""
+    if not url or not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return False
+    if parts.query or parts.fragment.startswith("/"):
+        return False
+    return (parts.path or "").lower() in _HUB_PATHS
+
+
 def is_crawler_trap(url: str) -> bool:
     """Return True if URL matches known infinite crawler trap patterns.
 
@@ -734,6 +773,11 @@ def is_crawler_trap(url: str) -> bool:
 
     if is_technical_subdomain(hostname):
         return True
+
+    if hostname == "csvc.hust.edu.vn":
+        path_lower = (parts.path or "").lower()
+        if path_lower == "/docs" or path_lower.startswith("/docs/"):
+            return True
 
     if _is_trap_path_and_query(parts.path, parts.query):
         return True

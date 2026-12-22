@@ -109,7 +109,10 @@ class ThreePartRankingIntegrationTest {
     @BeforeEach
     void setupDocs() throws Exception {
         crawlerNlpClient.clearCache();
-        indexService.deleteBatch(List.of("doc-title", "doc-intro", "doc-content", "doc-xss", "doc-legacy"));
+        indexService.deleteBatch(List.of(
+                "doc-title", "doc-intro", "doc-content", "doc-xss", "doc-legacy",
+                "doc-hub-page", "doc-article-page", "doc-pdf-page"
+        ));
 
         List<Map<String, Object>> docs = List.of(
                 threePartDoc("doc-content",
@@ -226,6 +229,69 @@ class ThreePartRankingIntegrationTest {
                 .andExpect(jsonPath("$.items[1].introSnippet").value(""))
                 .andExpect(jsonPath("$.items[1].titleHighlighted").value("Cổng thông tin cũ"))
                 .andExpect(jsonPath("$.items[1].snippet", containsString("<mark>tuyển sinh</mark>")));
+    }
+
+    @Test
+    void ranksArticlesAndPdfsAboveHubHomepagesWhileKeepingHubInResults() throws Exception {
+        indexService.deleteBatch(List.of("doc-title", "doc-intro", "doc-content"));
+
+        Map<String, Object> hubDoc = threePartDoc(
+                "doc-hub-page",
+                "Cổng thông tin tuyển sinh tuyển sinh tuyển sinh",
+                "cổng thông_tin tuyển_sinh tuyển_sinh tuyển_sinh",
+                "cong thong_tin tuyen_sinh tuyen_sinh tuyen_sinh",
+                "Tuyển sinh đại học tuyển sinh",
+                "tuyển_sinh đại_học tuyển_sinh",
+                "tuyen_sinh dai_hoc tuyen_sinh",
+                "Tuyển sinh Bách khoa Hà Nội tuyển sinh",
+                "tuyển_sinh bách_khoa hà_nội tuyển_sinh",
+                "tuyen_sinh bach_khoa ha_noi tuyen_sinh"
+        );
+        hubDoc.put("url", "https://ts-hn.hust.edu.vn/");
+        hubDoc.put("subdomain", "ts-hn.hust.edu.vn");
+
+        Map<String, Object> articleDoc = threePartDoc(
+                "doc-article-page",
+                "Thông báo tuyển sinh đại học 2026",
+                "thông_báo tuyển_sinh đại_học 2026",
+                "thong_bao tuyen_sinh dai_hoc 2026",
+                "Chi tiết chỉ tiêu các ngành",
+                "chi_tiết chỉ_tiêu các ngành",
+                "chi_tiet chi_tieu cac nganh",
+                "Hướng dẫn đăng ký xét tuyển tại Bách khoa Hà Nội",
+                "hướng_dẫn đăng_ký xét tuyển tại bách_khoa hà_nội",
+                "huong_dan dang_ky xet tuyen tai bach_khoa ha_noi"
+        );
+        articleDoc.put("url", "https://ts.hust.edu.vn/tin-tuc/thong-bao-tuyen-sinh-2026.html");
+        articleDoc.put("subdomain", "ts.hust.edu.vn");
+
+        Map<String, Object> pdfDoc = threePartDoc(
+                "doc-pdf-page",
+                "Đề án tuyển sinh năm 2026",
+                "đề_án tuyển_sinh năm 2026",
+                "de_an tuyen_sinh nam 2026",
+                "Văn bản chính thức",
+                "văn_bản chính_thức",
+                "van_ban chinh_thuc",
+                "Nội dung đề án chi tiết",
+                "nội_dung đề_án chi_tiết",
+                "noi_dung de_an chi_tiet"
+        );
+        pdfDoc.put("url", "https://ts.hust.edu.vn/uploads/de-an-tuyen-sinh-2026.pdf");
+        pdfDoc.put("subdomain", "ts.hust.edu.vn");
+        pdfDoc.put("doc_type", "pdf");
+
+        mockMvc.perform(post("/internal/documents/batch")
+                        .header(InternalApiKeyValidator.HEADER_NAME, TEST_API_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("documents", List.of(hubDoc, articleDoc, pdfDoc)))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.indexed").value(3));
+
+        mockMvc.perform(get("/api/search").param("q", "tuyển sinh"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalHits").value(3))
+                .andExpect(jsonPath("$.items[2].docId").value("doc-hub-page"));
     }
 
     private Map<String, Object> threePartDoc(

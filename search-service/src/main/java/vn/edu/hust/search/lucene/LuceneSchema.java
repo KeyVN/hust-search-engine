@@ -14,7 +14,10 @@ import org.apache.lucene.util.BytesRef;
 import vn.edu.hust.search.dto.BatchDocumentItem;
 import vn.edu.hust.search.util.VietnameseTextNormalizer;
 
+import java.net.URI;
 import java.text.Normalizer;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Lucene 10.1.0 field schema constants and document mapper for HUST crawled documents.
@@ -26,6 +29,7 @@ public final class LuceneSchema {
     public static final String SUBDOMAIN = "subdomain";
     public static final String DOC_TYPE = "doc_type";
     public static final String IS_SCANNED = "is_scanned";
+    public static final String IS_HUB = "is_hub";
     public static final String PUBLISHED_AT = "published_at";
     public static final String CRAWLED_AT = "crawled_at";
 
@@ -39,6 +43,10 @@ public final class LuceneSchema {
     public static final String TITLE_RAW = "title_raw";
     public static final String INTRO_RAW = "intro_raw";
     public static final String CONTENT_RAW = "content_raw";
+
+    private static final Set<String> HUB_PATHS = Set.of(
+            "", "/", "/vi", "/vi/", "/en", "/en/", "/index.html", "/index.php"
+    );
 
     public static final FieldType CONTENT_FIELD_TYPE;
 
@@ -76,6 +84,9 @@ public final class LuceneSchema {
 
         boolean isScanned = Boolean.TRUE.equals(item.isScanned());
         doc.add(new StringField(IS_SCANNED, Boolean.toString(isScanned), Field.Store.YES));
+
+        boolean isHub = isHubUrl(url);
+        doc.add(new StringField(IS_HUB, Boolean.toString(isHub), Field.Store.YES));
 
         if (item.publishedAt() != null) {
             long publishedAt = item.publishedAt();
@@ -118,6 +129,41 @@ public final class LuceneSchema {
         doc.add(new StoredField(CONTENT_RAW, contentRaw));
 
         return doc;
+    }
+
+    public static boolean isHubUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return false;
+        }
+        String trimmed = rawUrl.trim();
+        String path;
+        String query;
+        String fragment;
+        try {
+            URI uri = URI.create(trimmed);
+            path = uri.getRawPath();
+            query = uri.getRawQuery();
+            fragment = uri.getRawFragment();
+        } catch (IllegalArgumentException ex) {
+            int hashIdx = trimmed.indexOf('#');
+            fragment = hashIdx >= 0 ? trimmed.substring(hashIdx + 1) : null;
+            String withoutFrag = hashIdx >= 0 ? trimmed.substring(0, hashIdx) : trimmed;
+            int queryIdx = withoutFrag.indexOf('?');
+            query = queryIdx >= 0 ? withoutFrag.substring(queryIdx + 1) : null;
+            String withoutQuery = queryIdx >= 0 ? withoutFrag.substring(0, queryIdx) : withoutFrag;
+            int schemeIdx = withoutQuery.indexOf("://");
+            if (schemeIdx >= 0) {
+                int slashIdx = withoutQuery.indexOf('/', schemeIdx + 3);
+                path = slashIdx >= 0 ? withoutQuery.substring(slashIdx) : "";
+            } else {
+                path = withoutQuery;
+            }
+        }
+        if ((query != null && !query.isBlank()) || (fragment != null && fragment.startsWith("/"))) {
+            return false;
+        }
+        String normalizedPath = path == null ? "" : path.trim().toLowerCase(Locale.ROOT);
+        return HUB_PATHS.contains(normalizedPath);
     }
 
     private static String normalizeNfc(String value) {
