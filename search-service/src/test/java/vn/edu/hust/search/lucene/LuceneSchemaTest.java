@@ -71,6 +71,34 @@ class LuceneSchemaTest {
     }
 
     @Test
+    void asciiFieldsSplitUnderscoresIntoSpaces() {
+        BatchDocumentItem item = new BatchDocumentItem(
+                "doc-ascii-underscore",
+                "https://hust.edu.vn/hoc-bong",
+                "hust.edu.vn",
+                "html",
+                "Thông báo học bổng sinh viên",
+                "thông_báo học_bổng sinh_viên",
+                "thong_bao hoc_bong   sinh_vien",
+                "Đại học Bách khoa Hà Nội",
+                "đại_học bách_khoa hà_nội",
+                "dai_hoc bach_khoa ha_noi",
+                false,
+                1700000000000L,
+                1700000100000L,
+                "Giới thiệu học bổng khuyến khích",
+                "giới_thiệu học_bổng khuyến_khích",
+                ""
+        );
+
+        Document doc = LuceneSchema.toLuceneDocument(item);
+
+        assertThat(doc.getField(LuceneSchema.TITLE_ASCII).stringValue()).isEqualTo("thong bao hoc bong sinh vien");
+        assertThat(doc.getField(LuceneSchema.INTRO_ASCII).stringValue()).isEqualTo("gioi thieu hoc bong khuyen khich");
+        assertThat(doc.getField(LuceneSchema.CONTENT_ASCII).stringValue()).isEqualTo("dai hoc bach khoa ha noi");
+    }
+
+    @Test
     void legacySearchResponseConstructorsMaintainBackwardCompatibility() {
         SearchResponse.SearchResultItem legacyResult = new SearchResponse.SearchResultItem(
                 "doc-1",

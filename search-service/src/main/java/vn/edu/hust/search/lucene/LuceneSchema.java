@@ -97,13 +97,13 @@ public final class LuceneSchema {
         String titleSegmented = normalizeNfc(nonBlankOrFallback(item.titleSegmented(), titleRaw));
         String introSegmented = normalizeNfc(nonBlankOrFallback(item.introSegmented(), introRaw));
         String contentSegmented = normalizeNfc(nonBlankOrFallback(item.contentSegmented(), contentRaw));
-        String titleAscii = normalizeNfc(nullToEmpty(item.titleAscii()));
+        String titleAscii = normalizeAsciiField(item.titleAscii());
         String introAscii = (item.introAscii() != null && !item.introAscii().isBlank())
-                ? normalizeNfc(item.introAscii())
+                ? normalizeAsciiField(item.introAscii())
                 : (!introSegmented.isBlank()
-                    ? VietnameseTextNormalizer.stripDiacritics(introSegmented)
+                    ? normalizeAsciiField(VietnameseTextNormalizer.stripDiacritics(introSegmented))
                     : "");
-        String contentAscii = normalizeNfc(nullToEmpty(item.contentAscii()));
+        String contentAscii = normalizeAsciiField(item.contentAscii());
 
         doc.add(new TextField(TITLE, titleSegmented, Field.Store.NO));
         doc.add(new TextField(TITLE_ASCII, titleAscii, Field.Store.NO));
@@ -125,6 +125,20 @@ public final class LuceneSchema {
             return "";
         }
         return Normalizer.normalize(value, Normalizer.Form.NFC);
+    }
+
+    /**
+     * Normalizes *_ascii fields to NFC and splits PyVi underscore-joined compound tokens
+     * into space-separated single words so diacritic-free queries match reliably.
+     */
+    public static String normalizeAsciiField(String value) {
+        if (value == null || value.isBlank()) {
+            return "";
+        }
+        return normalizeNfc(value)
+                .replace('_', ' ')
+                .replaceAll("\\s+", " ")
+                .trim();
     }
 
     private static String nonBlankOrFallback(String primary, String fallback) {

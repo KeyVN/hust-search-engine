@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.ParseException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -50,12 +51,19 @@ public class SynonymService {
         }
     }
 
+    public record SynonymTerm(String display, String lower, String asciiLower) {
+    }
+
+    private record SynonymRule(List<SynonymTerm> inputs, List<SynonymTerm> outputs, boolean directional) {
+    }
+
     private record SynonymSnapshot(
             SynonymMap synonymMap,
             int ruleCount,
-            Instant loadedAt
+            Instant loadedAt,
+            List<SynonymRule> rules
     ) {
-        static final SynonymSnapshot EMPTY = new SynonymSnapshot(null, 0, null);
+        static final SynonymSnapshot EMPTY = new SynonymSnapshot(null, 0, null, List.of());
     }
 
     private final Path defaultFilePath;
@@ -97,7 +105,8 @@ public class SynonymService {
         }
 
         String normalizedContent = VietnameseTextNormalizer.normalizeNfc(rawContent);
-        int ruleCount = validateSyntax(normalizedContent);
+        List<SynonymRule> parsedRules = new ArrayList<>();
+        int ruleCount = validateSyntax(normalizedContent, parsedRules);
 
         SynonymMap parsedMap;
         if (ruleCount == 0) {
@@ -118,12 +127,106 @@ public class SynonymService {
         }
 
         Instant loadedAt = Instant.now();
-        currentSnapshot.set(new SynonymSnapshot(parsedMap, ruleCount, loadedAt));
+        currentSnapshot.set(new SynonymSnapshot(parsedMap, ruleCount, loadedAt, List.copyOf(parsedRules)));
         return new SynonymReloadResponse("reloaded", ruleCount, loadedAt.toString());
     }
 
     public int getRuleCount() {
         return currentSnapshot.get().ruleCount();
+    }
+
+    /**
+     * Fast in-memory lookup of HUST synonym/abbreviation phrases matching a query prefix or exact term.
+     * Supports both accented and diacritic-free queries without calling external services.
+     */
+    public List<String> suggestPhrases(String rawQuery, int maxResults) {
+        if (rawQuery == null || rawQuery.isBlank() || maxResults <= 0) {
+            return List.of();
+        }
+        List<SynonymRule> rules = currentSnapshot.get().rules();
+        if (rules.isEmpty()) {
+            return List.of();
+        }
+
+        String lowerQuery = VietnameseTextNormalizer.normalizeNfc(rawQuery)
+                .toLowerCase(Locale.ROOT)
+                .replace('_', ' ')
+                .replaceAll("\\s+", " ")
+                .trim();
+        String asciiQuery = VietnameseTextNormalizer.stripDiacritics(lowerQuery);
+
+        Set<String> exactMatches = new LinkedHashSet<>();
+        Set<String> prefixMatches = new LinkedHashSet<>();
+        Set<String> seenKeys = new LinkedHashSet<>();
+
+        for (SynonymRule rule : rules) {
+            boolean inputExact = rule.inputs().stream()
+                    .anyMatch(t -> t.lower().equals(lowerQuery) || t.asciiLower().equals(asciiQuery));
+            boolean inputPrefix = !inputExact && rule.inputs().stream()
+                    .anyMatch(t -> t.lower().startsWith(lowerQuery) || t.asciiLower().startsWith(asciiQuery));
+
+            if (inputExact) {
+                for (SynonymTerm out : rule.outputs()) {
+                    addSuggestionCandidate(out, exactMatches, seenKeys, lowerQuery, asciiQuery);
+                }
+            } else if (inputPrefix) {
+                for (SynonymTerm out : rule.outputs()) {
+                    addSuggestionCandidate(out, prefixMatches, seenKeys, lowerQuery, asciiQuery);
+                }
+            }
+
+            for (SynonymTerm out : rule.outputs()) {
+                if (out.lower().equals(lowerQuery) || out.asciiLower().equals(asciiQuery)) {
+                    if (!rule.directional()) {
+                        for (SynonymTerm in : rule.inputs()) {
+                            addSuggestionCandidate(in, exactMatches, seenKeys, lowerQuery, asciiQuery);
+                        }
+                    }
+                } else if (out.lower().startsWith(lowerQuery) || out.asciiLower().startsWith(asciiQuery)) {
+                    addSuggestionCandidate(out, prefixMatches, seenKeys, lowerQuery, asciiQuery);
+                }
+            }
+        }
+
+        List<String> results = new ArrayList<>(Math.min(maxResults, exactMatches.size() + prefixMatches.size()));
+        for (String s : exactMatches) {
+            if (results.size() >= maxResults) {
+                break;
+            }
+            results.add(s);
+        }
+        for (String s : prefixMatches) {
+            if (results.size() >= maxResults) {
+                break;
+            }
+            results.add(s);
+        }
+        return List.copyOf(results);
+    }
+
+    private void addSuggestionCandidate(
+            SynonymTerm term,
+            Set<String> target,
+            Set<String> seenKeys,
+            String lowerQuery,
+            String asciiQuery
+    ) {
+        if (term.asciiLower().equals(asciiQuery) && term.lower().equals(lowerQuery)) {
+            return;
+        }
+        if (seenKeys.add(term.asciiLower())) {
+            target.add(term.display());
+        }
+    }
+
+    private SynonymTerm toSynonymTerm(String raw) {
+        String display = VietnameseTextNormalizer.normalizeNfc(raw)
+                .replace('_', ' ')
+                .replaceAll("\\s+", " ")
+                .trim();
+        String lower = display.toLowerCase(Locale.ROOT);
+        String asciiLower = VietnameseTextNormalizer.stripDiacritics(lower);
+        return new SynonymTerm(display, lower, asciiLower);
     }
 
     /**
@@ -176,7 +279,7 @@ public class SynonymService {
     /**
      * Strict line-by-line pre-validator rejecting empty sides around '=>' and empty tokens around ','.
      */
-    private int validateSyntax(String content) {
+    private int validateSyntax(String content, List<SynonymRule> collectedRules) {
         String[] lines = content.split("\\R", -1);
         int ruleCount = 0;
 
@@ -212,8 +315,9 @@ public class SynonymService {
                     );
                 }
 
-                validateCommaList(lhs, lineNum, "left-hand side");
-                validateCommaList(rhs, lineNum, "right-hand side");
+                List<SynonymTerm> inputs = validateCommaList(lhs, lineNum, "left-hand side");
+                List<SynonymTerm> outputs = validateCommaList(rhs, lineNum, "right-hand side");
+                collectedRules.add(new SynonymRule(inputs, outputs, true));
                 ruleCount++;
             } else {
                 String[] parts = trimmed.split(",", -1);
@@ -223,15 +327,17 @@ public class SynonymService {
                             lineNum
                     );
                 }
-                validateCommaList(trimmed, lineNum, "synonym group");
+                List<SynonymTerm> group = validateCommaList(trimmed, lineNum, "synonym group");
+                collectedRules.add(new SynonymRule(group, group, false));
                 ruleCount++;
             }
         }
         return ruleCount;
     }
 
-    private void validateCommaList(String segment, int lineNum, String context) {
+    private List<SynonymTerm> validateCommaList(String segment, int lineNum, String context) {
         String[] parts = segment.split(",", -1);
+        List<SynonymTerm> terms = new ArrayList<>(parts.length);
         for (String part : parts) {
             if (part.trim().isEmpty()) {
                 throw new SynonymValidationException(
@@ -239,6 +345,8 @@ public class SynonymService {
                         lineNum
                 );
             }
+            terms.add(toSynonymTerm(part));
         }
+        return List.copyOf(terms);
     }
 }

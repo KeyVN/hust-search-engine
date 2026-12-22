@@ -12,6 +12,7 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TermQuery;
@@ -280,13 +281,40 @@ public class SearchService {
         }
 
         if (!asciiTokens.isEmpty()) {
-            root.add(buildFieldBoostQuery(LuceneSchema.TITLE_ASCII, asciiTokens, BOOST_TITLE_ASCII), BooleanClause.Occur.SHOULD);
-            root.add(buildFieldBoostQuery(LuceneSchema.INTRO_ASCII, asciiTokens, BOOST_INTRO_ASCII), BooleanClause.Occur.SHOULD);
-            root.add(buildFieldBoostQuery(LuceneSchema.CONTENT_ASCII, asciiTokens, BOOST_CONTENT_ASCII), BooleanClause.Occur.SHOULD);
+            root.add(buildAsciiFieldBoostQuery(LuceneSchema.TITLE_ASCII, asciiTokens, BOOST_TITLE_ASCII), BooleanClause.Occur.SHOULD);
+            root.add(buildAsciiFieldBoostQuery(LuceneSchema.INTRO_ASCII, asciiTokens, BOOST_INTRO_ASCII), BooleanClause.Occur.SHOULD);
+            root.add(buildAsciiFieldBoostQuery(LuceneSchema.CONTENT_ASCII, asciiTokens, BOOST_CONTENT_ASCII), BooleanClause.Occur.SHOULD);
         }
 
         root.setMinimumNumberShouldMatch(1);
         return root.build();
+    }
+
+    protected Query buildAsciiFieldBoostQuery(String field, List<String> tokens, float boost) {
+        BooleanQuery.Builder fieldQuery = new BooleanQuery.Builder();
+        for (String token : tokens) {
+            if (token == null || token.isBlank()) {
+                continue;
+            }
+            String lower = token.toLowerCase(Locale.ROOT);
+            if (lower.indexOf('_') >= 0) {
+                String[] parts = lower.replace('_', ' ').trim().split("\\s+");
+                if (parts.length == 1 && !parts[0].isBlank()) {
+                    fieldQuery.add(new TermQuery(new Term(field, parts[0])), BooleanClause.Occur.SHOULD);
+                } else if (parts.length > 1) {
+                    PhraseQuery.Builder pq = new PhraseQuery.Builder();
+                    for (String part : parts) {
+                        if (!part.isBlank()) {
+                            pq.add(new Term(field, part));
+                        }
+                    }
+                    fieldQuery.add(pq.build(), BooleanClause.Occur.SHOULD);
+                }
+            } else {
+                fieldQuery.add(new TermQuery(new Term(field, lower)), BooleanClause.Occur.SHOULD);
+            }
+        }
+        return new BoostQuery(fieldQuery.build(), boost);
     }
 
     protected Query buildFieldBoostQuery(String field, List<String> tokens, float boost) {

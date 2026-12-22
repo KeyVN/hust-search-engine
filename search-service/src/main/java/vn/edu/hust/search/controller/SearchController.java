@@ -8,7 +8,9 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import vn.edu.hust.search.dto.FacetsResponse;
 import vn.edu.hust.search.dto.SearchResponse;
+import vn.edu.hust.search.dto.SuggestResponse;
 import vn.edu.hust.search.service.SearchService;
+import vn.edu.hust.search.service.SuggestService;
 
 import java.util.Map;
 
@@ -20,9 +22,11 @@ import java.util.Map;
 public class SearchController {
 
     private final SearchService searchService;
+    private final SuggestService suggestService;
 
-    public SearchController(SearchService searchService) {
+    public SearchController(SearchService searchService, SuggestService suggestService) {
         this.searchService = searchService;
+        this.suggestService = suggestService;
     }
 
     @GetMapping("/search")
@@ -46,6 +50,14 @@ public class SearchController {
     @GetMapping("/facets")
     public FacetsResponse facets() {
         return searchService.getFacets();
+    }
+
+    @GetMapping("/suggest")
+    public SuggestResponse suggest(
+            @RequestParam(name = "q", defaultValue = "") String q,
+            @RequestParam(name = "limit", defaultValue = "8") int limit
+    ) {
+        return suggestService.suggest(q, limit);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
