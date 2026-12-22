@@ -13,8 +13,10 @@ from crawler_nlp.sitemap_harvester import (
     COMMON_SITEMAP_PATHS,
     HarvestedUrl,
     SitemapHarvestSummary,
+    _parse_retry_after,
     harvest_sitemaps,
     harvest_sitemaps_async,
+    mark_subdomains_has_sitemap,
     parse_robots_sitemaps,
     parse_sitemap_xml,
 )
@@ -322,6 +324,7 @@ def test_harvest_sitemaps_async_robots_multiple_sitemaps_and_multi_subdomain() -
         urls_found=4,
         urls_by_subdomain={"hust.edu.vn": 3, "soict.hust.edu.vn": 1},
         errors=[],
+        hosts_with_sitemap=("hust.edu.vn", "soict.hust.edu.vn"),
     )
 
 
@@ -702,6 +705,7 @@ def test_harvest_sitemaps_async_cross_subdomain_index_and_default_clients(
         urls_found=1,
         urls_by_subdomain={"ts.hust.edu.vn": 1},
         errors=[],
+        hosts_with_sitemap=("hust.edu.vn", "ts.hust.edu.vn"),
     )
     assert created_verify_flags == [True, False]
 
@@ -710,6 +714,9 @@ def test_harvest_sitemaps_async_cross_subdomain_index_and_default_clients(
     ("kwargs", "expected_message"),
     [
         ({"concurrency": 0}, "concurrency"),
+        ({"per_host_concurrency": 0}, "per_host_concurrency"),
+        ({"per_host_delay_seconds": -0.1}, "per_host_delay_seconds"),
+        ({"max_retries": -1}, "max_retries"),
         ({"max_sitemaps_per_host": 0}, "max_sitemaps_per_host"),
         ({"max_depth": -1}, "max_depth"),
         ({"timeout_seconds": 0}, "timeout_seconds"),
@@ -721,4 +728,173 @@ def test_harvest_sitemaps_async_validates_arguments(
 ) -> None:
     with pytest.raises(ValueError, match=expected_message):
         harvest_sitemaps(["https://hust.edu.vn"], **kwargs)
+
+
+def test_parse_retry_after_seconds_http_date_clamp_and_fallback() -> None:
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta, timezone
+
+    assert _parse_retry_after("3", fallback_seconds=1.0) == 3.0
+    assert _parse_retry_after("99", fallback_seconds=1.0, max_seconds=30.0) == 30.0
+    assert _parse_retry_after("-5", fallback_seconds=2.0) == 0.0
+    assert _parse_retry_after(None, fallback_seconds=4.0) == 4.0
+    assert _parse_retry_after("not-a-date", fallback_seconds=2.0) == 2.0
+
+    future_header = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=5), usegmt=True)
+    parsed_future = _parse_retry_after(future_header, fallback_seconds=1.0)
+    assert 3.0 <= parsed_future <= 6.0
+
+    far_future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120), usegmt=True)
+    assert _parse_retry_after(far_future, fallback_seconds=1.0, max_seconds=30.0) == 30.0
+
+
+def test_harvest_sitemaps_async_per_host_concurrency_and_delay() -> None:
+    active_by_host: dict[str, int] = {}
+    max_active_by_host: dict[str, int] = {}
+    timestamps_by_host: dict[str, list[float]] = {}
+
+    async def _run() -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
+        loop = asyncio.get_running_loop()
+
+        class _SlowTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                host = request.url.host
+                active_by_host[host] = active_by_host.get(host, 0) + 1
+                max_active_by_host[host] = max(max_active_by_host.get(host, 0), active_by_host[host])
+                timestamps_by_host.setdefault(host, []).append(loop.time())
+                try:
+                    await asyncio.sleep(0.02)
+                    url = str(request.url)
+                    if url == "https://sme.hust.edu.vn/robots.txt":
+                        return httpx.Response(
+                            200,
+                            text=(
+                                "Sitemap: https://sme.hust.edu.vn/s1.xml\n"
+                                "Sitemap: https://sme.hust.edu.vn/s2.xml\n"
+                                "Sitemap: https://sme.hust.edu.vn/s3.xml\n"
+                            ),
+                        )
+                    return httpx.Response(
+                        200,
+                        content=_make_urlset([(f"https://sme.hust.edu.vn/page-{url[-5]}", None)]),
+                    )
+                finally:
+                    active_by_host[host] -= 1
+
+        async with httpx.AsyncClient(transport=_SlowTransport()) as client:
+            return await harvest_sitemaps_async(
+                ["https://sme.hust.edu.vn"],
+                concurrency=8,
+                per_host_concurrency=1,
+                per_host_delay_seconds=0.05,
+                client=client,
+            )
+
+    urls, summary = asyncio.run(_run())
+    assert len(urls) == 3
+    assert summary.sitemaps_fetched == 3
+    assert summary.hosts_with_sitemap == ("sme.hust.edu.vn",)
+    assert max_active_by_host["sme.hust.edu.vn"] == 1
+    times = timestamps_by_host["sme.hust.edu.vn"]
+    assert len(times) == 4
+    for prev, curr in zip(times, times[1:]):
+        assert curr - prev >= 0.04
+
+
+def test_harvest_sitemaps_async_retries_429_and_503_with_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts: dict[str, int] = {}
+    sleep_calls: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(sitemap_harvester.asyncio, "sleep", fake_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        count = attempts.get(url, 0) + 1
+        attempts[url] = count
+        if url == "https://sme.hust.edu.vn/robots.txt":
+            return httpx.Response(
+                200,
+                text=(
+                    "Sitemap: https://sme.hust.edu.vn/rate-limited.xml\n"
+                    "Sitemap: https://sme.hust.edu.vn/unavailable.xml\n"
+                ),
+            )
+        if url == "https://sme.hust.edu.vn/rate-limited.xml":
+            if count == 1:
+                return httpx.Response(429, headers={"Retry-After": "2"})
+            return httpx.Response(
+                200,
+                content=_make_urlset([("https://sme.hust.edu.vn/ok-after-429", None)]),
+            )
+        if url == "https://sme.hust.edu.vn/unavailable.xml":
+            if count <= 2:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                content=_make_urlset([("https://sme.hust.edu.vn/ok-after-503", None)]),
+            )
+        return httpx.Response(404)
+
+    async def _run() -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await harvest_sitemaps_async(
+                ["https://sme.hust.edu.vn"],
+                per_host_delay_seconds=0.0,
+                client=client,
+            )
+
+    urls, summary = asyncio.run(_run())
+    assert {item.canonical_url for item in urls} == {
+        "https://sme.hust.edu.vn/ok-after-429",
+        "https://sme.hust.edu.vn/ok-after-503",
+    }
+    assert summary.errors == []
+    assert summary.hosts_with_sitemap == ("sme.hust.edu.vn",)
+    assert attempts["https://sme.hust.edu.vn/rate-limited.xml"] == 2
+    assert attempts["https://sme.hust.edu.vn/unavailable.xml"] == 3
+    assert 2.0 in sleep_calls
+    assert 1.0 in sleep_calls
+
+
+def test_mark_subdomains_has_sitemap_updates_and_deduplicates() -> None:
+    executed: list[tuple[str, object]] = []
+
+    class _FakeCursor:
+        rowcount = 2
+
+        def __enter__(self) -> _FakeCursor:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: object = None) -> None:
+            executed.append((sql, params))
+
+    class _FakeConn:
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+    assert mark_subdomains_has_sitemap([], conn=_FakeConn()) == 0
+    assert executed == []
+
+    updated = mark_subdomains_has_sitemap(
+        ["SME.HUST.EDU.VN", "sme.hust.edu.vn.", " soict.hust.edu.vn ", ""],
+        conn=_FakeConn(),
+    )
+    assert updated == 2
+    assert len(executed) == 1
+    sql, params = executed[0]
+    assert "UPDATE discovered_subdomains" in sql
+    assert "has_sitemap = TRUE" in sql
+    assert "subdomain = ANY(%s)" in sql
+    assert params == (["sme.hust.edu.vn", "soict.hust.edu.vn"],)
+
 

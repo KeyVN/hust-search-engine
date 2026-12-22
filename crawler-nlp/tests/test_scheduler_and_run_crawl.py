@@ -1230,6 +1230,101 @@ def test_run_discovery_and_seeding_wires_discovery_sitemaps_links_and_settings()
     assert frontier_rows["https://seee.hust.edu.vn/"] == ("subdomain_discovery", 5)
 
 
+def test_run_discovery_and_seeding_marks_has_sitemap_and_handles_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_db = FakePostgresConnection()
+    marked_calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    def fake_mark(subdomains: Any, **kwargs: Any) -> int:
+        marked_calls.append((tuple(subdomains), kwargs))
+        return len(tuple(subdomains))
+
+    monkeypatch.setattr(scheduler_module, "mark_subdomains_has_sitemap", fake_mark)
+
+    def fake_discover(**_kwargs: Any) -> list[DiscoveredSubdomain]:
+        return [
+            DiscoveredSubdomain(
+                subdomain="seee.hust.edu.vn",
+                base_url="https://seee.hust.edu.vn/",
+                discovery_source="seed",
+                is_alive=True,
+                http_status=200,
+            ),
+            DiscoveredSubdomain(
+                subdomain="sme.hust.edu.vn",
+                base_url="https://sme.hust.edu.vn/",
+                discovery_source="seed",
+                is_alive=True,
+                http_status=200,
+            ),
+        ]
+
+    def fake_harvest_explicit(base_urls: list[str], **_kwargs: Any) -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
+        return (
+            [],
+            SitemapHarvestSummary(
+                subdomains_scanned=len(base_urls),
+                sitemaps_fetched=2,
+                urls_found=0,
+                urls_by_subdomain={},
+                errors=[],
+                hosts_with_sitemap=("seee.hust.edu.vn", "sme.hust.edu.vn"),
+            ),
+        )
+
+    settings = CrawlerSettings(seed_urls=("https://seee.hust.edu.vn/",))
+    run_discovery_and_seeding(
+        settings,
+        conn=fake_db,
+        do_seed_from_links=False,
+        discover_fn=fake_discover,
+        harvest_sitemaps_fn=fake_harvest_explicit,
+    )
+    assert len(marked_calls) == 1
+    assert marked_calls[0][0] == ("seee.hust.edu.vn", "sme.hust.edu.vn")
+    assert marked_calls[0][1]["conn"] is fake_db
+
+    # Fallback to urls_by_subdomain when hosts_with_sitemap is empty
+    marked_calls.clear()
+
+    def fake_harvest_fallback(base_urls: list[str], **_kwargs: Any) -> tuple[list[HarvestedUrl], SitemapHarvestSummary]:
+        return (
+            [],
+            SitemapHarvestSummary(
+                subdomains_scanned=len(base_urls),
+                sitemaps_fetched=1,
+                urls_found=3,
+                urls_by_subdomain={"sme.hust.edu.vn": 3},
+                errors=[],
+            ),
+        )
+
+    run_discovery_and_seeding(
+        settings,
+        conn=fake_db,
+        do_discover_subdomains=False,
+        do_seed_from_links=False,
+        harvest_sitemaps_fn=fake_harvest_fallback,
+    )
+    assert len(marked_calls) == 1
+    assert marked_calls[0][0] == ("sme.hust.edu.vn",)
+
+    # Errors during mark_subdomains_has_sitemap are swallowed safely
+    def exploding_mark(_subdomains: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("discovered_subdomains missing")
+
+    monkeypatch.setattr(scheduler_module, "mark_subdomains_has_sitemap", exploding_mark)
+    summary = run_discovery_and_seeding(
+        settings,
+        conn=fake_db,
+        do_discover_subdomains=False,
+        do_seed_from_links=False,
+        harvest_sitemaps_fn=fake_harvest_explicit,
+    )
+    assert summary.sitemaps_fetched == 2
+
+
 def test_create_crawl_scheduler_parallel_mode_and_error_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

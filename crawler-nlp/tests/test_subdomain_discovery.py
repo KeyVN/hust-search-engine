@@ -14,6 +14,7 @@ import pytest
 
 import crawler_nlp.subdomain_discovery as sd
 from crawler_nlp.subdomain_discovery import (
+    CERTSPOTTER_QUERY_URL,
     CRTSH_QUERY_URL,
     HUST_KNOWN_SUBDOMAINS,
     DiscoveredSubdomain,
@@ -261,6 +262,17 @@ def test_known_subdomains_seed_completeness_and_validity() -> None:
         "doan.hust.edu.vn",
         "congdoan.hust.edu.vn",
         "ict.hust.edu.vn",
+        "fintech.hust.edu.vn",
+        "csv.hust.edu.vn",
+        "bkoffice.hust.edu.vn",
+        "bksign.hust.edu.vn",
+        "tsa.hust.edu.vn",
+        "ctt-daotao.hust.edu.vn",
+        "svbk.hust.edu.vn",
+        "e.hust.edu.vn",
+        "asso.hust.edu.vn",
+        "ts-hn.hust.edu.vn",
+        "work.hust.edu.vn",
     }
     assert isinstance(HUST_KNOWN_SUBDOMAINS, tuple)
     assert len(HUST_KNOWN_SUBDOMAINS) == len(set(HUST_KNOWN_SUBDOMAINS))
@@ -372,7 +384,17 @@ def test_fetch_crtsh_subdomains_sync_and_async_parse_multiline_and_wildcards() -
 
 
 @pytest.mark.parametrize("mode", ["timeout", "http_500", "invalid_json", "non_list_json"])
-def test_fetch_crtsh_subdomains_failures_return_empty_set(mode: str) -> None:
+def test_fetch_crtsh_subdomains_failures_return_empty_set(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sd.time, "sleep", lambda _s: None)
+
+    async def _no_sleep(_s: float) -> None:
+        return None
+
+    monkeypatch.setattr(sd.asyncio, "sleep", _no_sleep)
+
     def handler(request: httpx.Request) -> httpx.Response:
         if mode == "timeout":
             raise httpx.ReadTimeout("crt.sh timed out", request=request)
@@ -390,6 +412,53 @@ def test_fetch_crtsh_subdomains_failures_return_empty_set(mode: str) -> None:
             return await fetch_crtsh_subdomains_async(timeout_seconds=1.0, client=async_client)
 
     assert asyncio.run(_run_async()) == set()
+
+
+def test_fetch_crtsh_retries_and_falls_back_to_certspotter_on_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sync_sleeps: list[float] = []
+    async_sleeps: list[float] = []
+    monkeypatch.setattr(sd.time, "sleep", lambda s: sync_sleeps.append(s))
+
+    async def _fake_async_sleep(s: float) -> None:
+        async_sleeps.append(s)
+
+    monkeypatch.setattr(sd.asyncio, "sleep", _fake_async_sleep)
+
+    calls: list[str] = []
+    certspotter_payload = [
+        {"dns_names": ["*.fintech.hust.edu.vn", "csv.hust.edu.vn", "evil.example.com"]},
+        {"dns_names": ["fintech.hust.edu.vn", "TSA.HUST.EDU.VN.", "*.*.bad.hust.edu.vn"]},
+        "not-a-dict",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        calls.append(url)
+        if url == CRTSH_QUERY_URL:
+            return httpx.Response(502, text="Bad Gateway")
+        if url == CERTSPOTTER_QUERY_URL:
+            return httpx.Response(200, json=certspotter_payload)
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as sync_client:
+        sync_result = fetch_crtsh_subdomains(client=sync_client)
+
+    assert sync_result == {"fintech.hust.edu.vn", "csv.hust.edu.vn", "tsa.hust.edu.vn"}
+    assert sync_sleeps == [1.0, 2.0]
+    assert calls == [CRTSH_QUERY_URL, CRTSH_QUERY_URL, CRTSH_QUERY_URL, CERTSPOTTER_QUERY_URL]
+
+    calls.clear()
+
+    async def _run_async() -> set[str]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as async_client:
+            return await fetch_crtsh_subdomains_async(client=async_client)
+
+    async_result = asyncio.run(_run_async())
+    assert async_result == {"fintech.hust.edu.vn", "csv.hust.edu.vn", "tsa.hust.edu.vn"}
+    assert async_sleeps == [1.0, 2.0]
+    assert calls == [CRTSH_QUERY_URL, CRTSH_QUERY_URL, CRTSH_QUERY_URL, CERTSPOTTER_QUERY_URL]
 
 
 def test_load_db_subdomains_combines_all_tables_and_filters_scope() -> None:

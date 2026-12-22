@@ -41,6 +41,7 @@ from crawler_nlp.sitemap_harvester import (
     HarvestedUrl,
     SitemapHarvestSummary,
     harvest_sitemaps,
+    mark_subdomains_has_sitemap,
 )
 from crawler_nlp.spider import run_spider_collect
 from crawler_nlp.subdomain_discovery import (
@@ -551,6 +552,18 @@ def run_discovery_and_seeding(
                 sitemaps_fetched = harvest_summary.sitemaps_fetched
                 sitemap_urls_found = harvest_summary.urls_found
                 errors.extend(harvest_summary.errors)
+                hosts_with_sitemap = getattr(harvest_summary, "hosts_with_sitemap", None) or tuple(
+                    harvest_summary.urls_by_subdomain.keys()
+                )
+                if hosts_with_sitemap:
+                    try:
+                        mark_subdomains_has_sitemap(hosts_with_sitemap, **db_kwargs)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to update has_sitemap flags for %d subdomains: %s",
+                            len(hosts_with_sitemap),
+                            exc,
+                        )
                 if harvested_urls:
                     sitemap_seeds_inserted = int(
                         seed_frontier_urls(

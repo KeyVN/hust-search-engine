@@ -8,6 +8,7 @@ import logging
 import re
 import socket
 import sys
+import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,6 +31,13 @@ connect_db = _db_module.connect_db
 _ORIG_CONNECT_DB = _db_module.connect_db
 
 CRTSH_QUERY_URL = "https://crt.sh/?q=%25.hust.edu.vn&output=json"
+CERTSPOTTER_QUERY_URL = (
+    "https://api.certspotter.com/v1/issuances"
+    "?domain=hust.edu.vn&include_subdomains=true&expand=dns_names"
+)
+_CT_RETRY_STATUS_CODES: frozenset[int] = frozenset({502, 503, 504})
+_CT_MAX_RETRIES = 2
+_CT_RETRY_BACKOFF_SECONDS = 1.0
 DEFAULT_USER_AGENT = "HustSearchSubdomainProbe/1.0 (+https://hust.edu.vn)"
 MAX_PROBE_REDIRECTS = 10
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
@@ -98,6 +106,17 @@ HUST_KNOWN_SUBDOMAINS: tuple[str, ...] = (
     "doan.hust.edu.vn",
     "congdoan.hust.edu.vn",
     "ict.hust.edu.vn",
+    "fintech.hust.edu.vn",
+    "csv.hust.edu.vn",
+    "bkoffice.hust.edu.vn",
+    "bksign.hust.edu.vn",
+    "tsa.hust.edu.vn",
+    "ctt-daotao.hust.edu.vn",
+    "svbk.hust.edu.vn",
+    "e.hust.edu.vn",
+    "asso.hust.edu.vn",
+    "ts-hn.hust.edu.vn",
+    "work.hust.edu.vn",
 )
 
 @dataclass(frozen=True, slots=True)
@@ -197,25 +216,127 @@ def _parse_crtsh_payload(payload: Any) -> set[str]:
     return subdomains
 
 
-def fetch_crtsh_subdomains(
+def _parse_certspotter_payload(payload: Any) -> set[str]:
+    """Extract valid HUST subdomains from CertSpotter JSON array (`dns_names`)."""
+    if not isinstance(payload, list):
+        return set()
+    subdomains: set[str] = set()
+    for entry in payload:
+        if not isinstance(entry, Mapping):
+            continue
+        dns_names = entry.get("dns_names")
+        if not isinstance(dns_names, list):
+            continue
+        for raw_name in dns_names:
+            if not isinstance(raw_name, str):
+                continue
+            candidate = _normalize_hostname(raw_name)
+            if candidate.startswith("*."):
+                candidate = candidate[2:]
+            if is_valid_hust_subdomain(candidate):
+                subdomains.add(candidate)
+    return subdomains
+
+
+def fetch_certspotter_subdomains(
     timeout_seconds: float = 15.0,
     *,
     client: httpx.Client | None = None,
 ) -> set[str]:
-    """Synchronously query crt.sh Certificate Transparency logs for *.hust.edu.vn."""
+    """Synchronously query CertSpotter CT API as fallback when crt.sh fails."""
     owns_client = client is None
     http_client = client or httpx.Client(timeout=timeout_seconds, follow_redirects=True)
     try:
         get_kwargs: dict[str, Any] = (
             {"timeout": timeout_seconds} if isinstance(http_client, httpx.Client) else {}
         )
-        response = http_client.get(CRTSH_QUERY_URL, **get_kwargs)
+        response = http_client.get(CERTSPOTTER_QUERY_URL, **get_kwargs)
         response.raise_for_status()
         payload = response.json()
-        return _parse_crtsh_payload(payload)
+        return _parse_certspotter_payload(payload)
     except (httpx.HTTPError, TimeoutError, ValueError, TypeError) as exc:
-        logger.warning("Failed to fetch crt.sh subdomains: %s", exc)
+        logger.warning("Failed to fetch CertSpotter subdomains: %s", exc)
         return set()
+    finally:
+        if owns_client:
+            http_client.close()
+
+
+async def fetch_certspotter_subdomains_async(
+    timeout_seconds: float = 15.0,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> set[str]:
+    """Asynchronously query CertSpotter CT API as fallback when crt.sh fails."""
+    owns_client = client is None
+    http_client = client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True)
+    try:
+        get_kwargs: dict[str, Any] = (
+            {"timeout": timeout_seconds} if isinstance(http_client, httpx.AsyncClient) else {}
+        )
+        response = await http_client.get(CERTSPOTTER_QUERY_URL, **get_kwargs)
+        response.raise_for_status()
+        payload = response.json()
+        return _parse_certspotter_payload(payload)
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError) as exc:
+        logger.warning("Failed to fetch CertSpotter subdomains asynchronously: %s", exc)
+        return set()
+    finally:
+        if owns_client:
+            await _close_async_client(http_client)
+
+
+def fetch_crtsh_subdomains(
+    timeout_seconds: float = 15.0,
+    *,
+    client: httpx.Client | None = None,
+    max_retries: int = _CT_MAX_RETRIES,
+    retry_backoff_seconds: float = _CT_RETRY_BACKOFF_SECONDS,
+) -> set[str]:
+    """Synchronously query crt.sh CT logs with retry backoff and CertSpotter fallback."""
+    owns_client = client is None
+    http_client = client or httpx.Client(timeout=timeout_seconds, follow_redirects=True)
+    try:
+        get_kwargs: dict[str, Any] = (
+            {"timeout": timeout_seconds} if isinstance(http_client, httpx.Client) else {}
+        )
+        for attempt in range(max_retries + 1):
+            try:
+                response = http_client.get(CRTSH_QUERY_URL, **get_kwargs)
+                if response.status_code in _CT_RETRY_STATUS_CODES and attempt < max_retries:
+                    delay = retry_backoff_seconds * (2**attempt)
+                    logger.warning(
+                        "crt.sh returned HTTP %d; retrying in %.1fs (attempt %d/%d)",
+                        response.status_code,
+                        delay,
+                        attempt + 1,
+                        max_retries,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                response.raise_for_status()
+                payload = response.json()
+                return _parse_crtsh_payload(payload)
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                if attempt < max_retries:
+                    delay = retry_backoff_seconds * (2**attempt)
+                    logger.warning(
+                        "crt.sh timed out (%s); retrying in %.1fs (attempt %d/%d)",
+                        exc,
+                        delay,
+                        attempt + 1,
+                        max_retries,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                logger.warning("Failed to fetch crt.sh subdomains: %s", exc)
+                break
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                logger.warning("Failed to fetch crt.sh subdomains: %s", exc)
+                break
+        return fetch_certspotter_subdomains(timeout_seconds=timeout_seconds, client=http_client)
     finally:
         if owns_client:
             http_client.close()
@@ -225,21 +346,56 @@ async def fetch_crtsh_subdomains_async(
     timeout_seconds: float = 15.0,
     *,
     client: httpx.AsyncClient | None = None,
+    max_retries: int = _CT_MAX_RETRIES,
+    retry_backoff_seconds: float = _CT_RETRY_BACKOFF_SECONDS,
 ) -> set[str]:
-    """Asynchronously query crt.sh Certificate Transparency logs for *.hust.edu.vn."""
+    """Asynchronously query crt.sh CT logs with retry backoff and CertSpotter fallback."""
     owns_client = client is None
     http_client = client or httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=True)
     try:
         get_kwargs: dict[str, Any] = (
             {"timeout": timeout_seconds} if isinstance(http_client, httpx.AsyncClient) else {}
         )
-        response = await http_client.get(CRTSH_QUERY_URL, **get_kwargs)
-        response.raise_for_status()
-        payload = response.json()
-        return _parse_crtsh_payload(payload)
-    except (httpx.HTTPError, TimeoutError, ValueError, TypeError) as exc:
-        logger.warning("Failed to fetch crt.sh subdomains asynchronously: %s", exc)
-        return set()
+        for attempt in range(max_retries + 1):
+            try:
+                response = await http_client.get(CRTSH_QUERY_URL, **get_kwargs)
+                if response.status_code in _CT_RETRY_STATUS_CODES and attempt < max_retries:
+                    delay = retry_backoff_seconds * (2**attempt)
+                    logger.warning(
+                        "crt.sh returned HTTP %d; retrying asynchronously in %.1fs (attempt %d/%d)",
+                        response.status_code,
+                        delay,
+                        attempt + 1,
+                        max_retries,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                response.raise_for_status()
+                payload = response.json()
+                return _parse_crtsh_payload(payload)
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                if attempt < max_retries:
+                    delay = retry_backoff_seconds * (2**attempt)
+                    logger.warning(
+                        "crt.sh timed out asynchronously (%s); retrying in %.1fs (attempt %d/%d)",
+                        exc,
+                        delay,
+                        attempt + 1,
+                        max_retries,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                logger.warning("Failed to fetch crt.sh subdomains asynchronously: %s", exc)
+                break
+            except (httpx.HTTPError, ValueError, TypeError) as exc:
+                logger.warning("Failed to fetch crt.sh subdomains asynchronously: %s", exc)
+                break
+        return await fetch_certspotter_subdomains_async(
+            timeout_seconds=timeout_seconds,
+            client=http_client,
+        )
     finally:
         if owns_client:
             await _close_async_client(http_client)

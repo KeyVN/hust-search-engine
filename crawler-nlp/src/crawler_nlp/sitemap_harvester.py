@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+from email.utils import parsedate_to_datetime
 import gzip
 import logging
 import re
 import ssl
 import xml.etree.ElementTree as ET
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
+import crawler_nlp.db as _db_module
 from crawler_nlp.url_utils import (
     DOCUMENT_EXTENSIONS,
     canonicalize_url,
@@ -44,6 +47,9 @@ HTML_PRIORITY = 5
 _GZIP_MAGIC = b"\x1f\x8b"
 _MAX_REDIRECTS = 5
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_TRANSIENT_RETRY_STATUS_CODES: frozenset[int] = frozenset({429, 503})
+_MAX_TRANSIENT_RETRIES = 3
+_MAX_RETRY_AFTER_SECONDS = 30.0
 _DEFAULT_USER_AGENT = "HUSTSearchBot/1.0 (+https://hust.edu.vn)"
 _ROBOTS_SITEMAP_RE = re.compile(r"^\s*sitemap\s*:\s*(.*)$", re.IGNORECASE)
 _BARE_AMP_BYTES_RE = re.compile(
@@ -75,6 +81,7 @@ class SitemapHarvestSummary:
     urls_found: int
     urls_by_subdomain: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    hosts_with_sitemap: tuple[str, ...] = ()
 
 
 def _format_netloc(scheme: str, hostname: str, port: int | None) -> str:
@@ -332,10 +339,77 @@ def _decode_robots_text(response: httpx.Response) -> str:
         return response.content.decode("utf-8", errors="replace")
 
 
+def _parse_retry_after(
+    header_value: str | None,
+    *,
+    fallback_seconds: float,
+    max_seconds: float = _MAX_RETRY_AFTER_SECONDS,
+) -> float:
+    """Parse HTTP Retry-After header (seconds or HTTP-date), clamped to [0, max_seconds]."""
+    if header_value is None:
+        return min(max(0.0, fallback_seconds), max_seconds)
+    cleaned = header_value.strip()
+    if not cleaned:
+        return min(max(0.0, fallback_seconds), max_seconds)
+    try:
+        seconds = float(cleaned)
+    except ValueError:
+        try:
+            retry_dt = parsedate_to_datetime(cleaned)
+        except (TypeError, ValueError, IndexError):
+            return min(max(0.0, fallback_seconds), max_seconds)
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+        seconds = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+    return min(max(0.0, seconds), max_seconds)
+
+
+def mark_subdomains_has_sitemap(
+    subdomains: Iterable[str],
+    *,
+    dsn: str | None = None,
+    conn: Any | None = None,
+) -> int:
+    """Mark discovered_subdomains.has_sitemap = TRUE for hosts with at least one valid sitemap."""
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in subdomains:
+        if not isinstance(raw, str):
+            continue
+        host = raw.strip().lower().rstrip(".")
+        if host and host not in seen:
+            seen.add(host)
+            normalized.append(host)
+
+    if not normalized:
+        return 0
+
+    sql = """
+        UPDATE discovered_subdomains
+        SET has_sitemap = TRUE, updated_at = NOW()
+        WHERE subdomain = ANY(%s)
+    """
+    with _db_module.use_db(
+        dsn=dsn,
+        conn=conn,
+        ensure_schema=False,
+        commit=True,
+    ) as active_conn:
+        with active_conn.cursor() as cur:
+            cur.execute(sql, (normalized,))
+            rowcount = getattr(cur, "rowcount", None)
+    if isinstance(rowcount, int) and rowcount >= 0:
+        return rowcount
+    return len(normalized)
+
+
 async def harvest_sitemaps_async(
     base_urls: Sequence[str],
     *,
     concurrency: int = 16,
+    per_host_concurrency: int = 1,
+    per_host_delay_seconds: float = 0.5,
+    max_retries: int = _MAX_TRANSIENT_RETRIES,
     max_sitemaps_per_host: int = 50,
     max_depth: int = 3,
     timeout_seconds: float = 12.0,
@@ -346,6 +420,12 @@ async def harvest_sitemaps_async(
     """Concurrently harvest and recursively expand sitemaps across HUST subdomains."""
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
+    if per_host_concurrency < 1:
+        raise ValueError("per_host_concurrency must be >= 1")
+    if per_host_delay_seconds < 0:
+        raise ValueError("per_host_delay_seconds must be >= 0")
+    if max_retries < 0:
+        raise ValueError("max_retries must be >= 0")
     if max_sitemaps_per_host < 1:
         raise ValueError("max_sitemaps_per_host must be >= 1")
     if max_depth < 0:
@@ -369,16 +449,22 @@ async def harvest_sitemaps_async(
             urls_found=0,
             urls_by_subdomain={},
             errors=[],
+            hosts_with_sitemap=(),
         )
 
     semaphore = asyncio.Semaphore(concurrency)
+    host_semaphores: dict[str, asyncio.Semaphore] = {}
+    host_delay_locks: dict[str, asyncio.Lock] = {}
+    host_last_request_at: dict[str, float] = {}
     insecure_client_lock = asyncio.Lock()
     insecure_hosts: set[str] = set()
     visited_sitemaps: set[str] = set()
     host_sitemap_counts: dict[str, int] = {}
+    valid_sitemap_hosts: set[str] = set()
     harvested_by_url: dict[str, HarvestedUrl] = {}
     errors: list[str] = []
     sitemaps_fetched = 0
+    loop = asyncio.get_running_loop()
 
     def _merge_items(items: Sequence[HarvestedUrl]) -> None:
         for item in items:
@@ -428,16 +514,30 @@ async def harvest_sitemaps_async(
                     )
             return fallback_insecure_client
 
-        async def _fetch_url(target_url: str) -> tuple[httpx.Response | None, str | None]:
-            current_url = target_url
-            async with semaphore:
-                for _ in range(_MAX_REDIRECTS + 1):
-                    host = extract_subdomain(current_url)
-                    scheme = urlsplit(current_url).scheme.lower()
+        async def _wait_for_host_slot(host: str) -> None:
+            if per_host_delay_seconds <= 0:
+                return
+            lock = host_delay_locks.setdefault(host, asyncio.Lock())
+            async with lock:
+                now = loop.time()
+                last_at = host_last_request_at.get(host)
+                if last_at is not None:
+                    wait_seconds = per_host_delay_seconds - (now - last_at)
+                    if wait_seconds > 0:
+                        await asyncio.sleep(wait_seconds)
+                host_last_request_at[host] = loop.time()
+
+        async def _fetch_once(current_url: str, host: str) -> tuple[httpx.Response | None, str | None]:
+            scheme = urlsplit(current_url).scheme.lower()
+            host_sem = host_semaphores.setdefault(host, asyncio.Semaphore(per_host_concurrency))
+            async with host_sem:
+                async with semaphore:
+                    await _wait_for_host_slot(host)
                     use_insecure = allow_insecure_ssl and scheme == "https" and host in insecure_hosts
                     active_client = await _get_insecure_client() if use_insecure else secure_client
                     try:
                         resp = await active_client.get(current_url)
+                        return resp, None
                     except (httpx.HTTPError, ssl.SSLError) as exc:
                         can_retry_insecure = (
                             allow_insecure_ssl
@@ -452,26 +552,58 @@ async def harvest_sitemaps_async(
                         retry_client = await _get_insecure_client()
                         try:
                             resp = await retry_client.get(current_url)
+                            return resp, None
                         except (httpx.HTTPError, ssl.SSLError) as retry_exc:
                             return (
                                 None,
                                 f"Failed fetching {current_url} (insecure SSL retry): {retry_exc}",
                             )
 
-                    if resp.status_code in _REDIRECT_STATUS_CODES and "location" in resp.headers:
-                        next_url = urljoin(current_url, resp.headers["location"])
-                        if not is_allowed_hust_url(next_url):
-                            return (
-                                None,
-                                f"Blocked redirect outside HUST scope: {current_url} -> {next_url}",
-                            )
-                        current_url = _normalize_fetch_url(next_url)
+        async def _fetch_url(target_url: str) -> tuple[httpx.Response | None, str | None]:
+            current_url = target_url
+            for _ in range(_MAX_REDIRECTS + 1):
+                host = extract_subdomain(current_url)
+                resp: httpx.Response | None = None
+                err: str | None = None
+                for attempt in range(max_retries + 1):
+                    resp, err = await _fetch_once(current_url, host)
+                    if err is not None:
+                        return None, err
+                    assert resp is not None
+                    if resp.status_code in _TRANSIENT_RETRY_STATUS_CODES and attempt < max_retries:
+                        backoff = float(2**attempt)
+                        delay = _parse_retry_after(
+                            resp.headers.get("Retry-After"),
+                            fallback_seconds=backoff,
+                        )
+                        logger.debug(
+                            "Retrying %s after HTTP %d in %.2fs (attempt %d/%d)",
+                            current_url,
+                            resp.status_code,
+                            delay,
+                            attempt + 1,
+                            max_retries,
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
                         continue
+                    break
 
-                    final_url = str(resp.url) if resp.request is not None else current_url
-                    if final_url and not is_allowed_hust_url(final_url):
-                        return None, f"Blocked response outside HUST scope: {final_url}"
-                    return resp, None
+                assert resp is not None
+                if resp.status_code in _REDIRECT_STATUS_CODES and "location" in resp.headers:
+                    next_url = urljoin(current_url, resp.headers["location"])
+                    if not is_allowed_hust_url(next_url):
+                        return (
+                            None,
+                            f"Blocked redirect outside HUST scope: {current_url} -> {next_url}",
+                        )
+                    current_url = _normalize_fetch_url(next_url)
+                    continue
+
+                final_url = str(resp.url) if resp.request is not None else current_url
+                if final_url and not is_allowed_hust_url(final_url):
+                    return None, f"Blocked response outside HUST scope: {final_url}"
+                return resp, None
 
             return None, f"Too many redirects fetching {target_url}"
 
@@ -504,6 +636,8 @@ async def harvest_sitemaps_async(
                 errors.append(f"Invalid or unsupported sitemap XML at {final_url}")
                 return
 
+            valid_sitemap_hosts.add(extract_subdomain(reserved))
+            valid_sitemap_hosts.add(extract_subdomain(final_url))
             _merge_items(items)
             if child_sitemaps and depth < max_depth:
                 await asyncio.gather(
@@ -547,6 +681,7 @@ async def harvest_sitemaps_async(
 
                 found_valid = True
                 host_sitemap_counts[host] = host_sitemap_counts.get(host, 0) + 1
+                valid_sitemap_hosts.add(host)
                 sitemaps_fetched += 1
                 _merge_items(items)
                 if child_sitemaps and max_depth > 0:
@@ -594,6 +729,7 @@ async def harvest_sitemaps_async(
         urls_found=len(results),
         urls_by_subdomain=urls_by_subdomain,
         errors=errors,
+        hosts_with_sitemap=tuple(sorted(valid_sitemap_hosts)),
     )
     return results, summary
 
