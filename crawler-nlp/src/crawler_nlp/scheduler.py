@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import inspect
 import logging
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timezone
 from typing import Any
@@ -17,6 +16,9 @@ from crawler_nlp.crawl_models import (
     AttachmentDownloadPayload,
     CrawledPagePayload,
     CrawlStatusEvent,
+    call_with_supported_kwargs,
+    extract_known_doc_ids,
+    increment_doc_type,
 )
 from crawler_nlp.crawl_sync import (
     create_crawl_run,
@@ -28,7 +30,7 @@ from crawler_nlp.crawl_sync import (
     sync_all_pending,
     upsert_crawled_document,
 )
-from crawler_nlp.db import connect_db, ensure_frontier_schema
+from crawler_nlp.db import connect_db, ensure_frontier_schema, use_db
 from crawler_nlp.frontier import (
     seed_frontier_from_discovered_subdomains,
     seed_frontier_from_document_links,
@@ -100,21 +102,6 @@ _ORIG_ENSURE_FRONTIER_SCHEMA = ensure_frontier_schema
 _ORIG_CONNECT_DB = connect_db
 
 
-def _increment_doc_type(counts: dict[str, int], doc_type: str) -> None:
-    counts[doc_type] = counts.get(doc_type, 0) + 1
-
-
-def _extract_known_doc_ids(known_urls: Mapping[str, Mapping[str, Any]]) -> set[str]:
-    doc_ids: set[str] = set()
-    for state in known_urls.values():
-        raw_id = state.get("doc_id") if isinstance(state, Mapping) else None
-        if raw_id:
-            cleaned = str(raw_id).strip()
-            if cleaned:
-                doc_ids.add(cleaned)
-    return doc_ids
-
-
 def _process_crawled_page(
     item: CrawledPagePayload,
     *,
@@ -139,7 +126,7 @@ def _process_crawled_page(
         outlinks=item.outlinks,
         **db_kwargs,
     )
-    _increment_doc_type(doc_type_counts, item.doc_type)
+    increment_doc_type(doc_type_counts, item.doc_type)
     if result == "UPSERTED":
         return (1, 0)
     return (0, 1)
@@ -185,7 +172,7 @@ def _process_attachment(
         crawled_at=item.crawled_at,
         **db_kwargs,
     )
-    _increment_doc_type(doc_type_counts, extracted.doc_type)
+    increment_doc_type(doc_type_counts, extracted.doc_type)
     if result == "UPSERTED":
         return (1, 0, 0)
     return (0, 1, 0)
@@ -269,7 +256,7 @@ def run_crawl_cycle(
 
     try:
         known_urls = load_known_url_states(**db_kwargs)
-        known_doc_ids = _extract_known_doc_ids(known_urls)
+        known_doc_ids = extract_known_doc_ids(known_urls)
 
         runner = spider_runner or run_spider_collect
         items, raw_pages_crawled = runner(
@@ -368,60 +355,6 @@ def run_crawl_cycle(
     finally:
         if owns_tika:
             active_tika.close()
-
-
-@contextmanager
-def _managed_discovery_connection(
-    *,
-    conn: Any | None = None,
-    conn_factory: Callable[[], Any] | None = None,
-) -> Iterator[Any | None]:
-    """Yield caller/factory connection if supplied without closing caller-owned connections."""
-    if conn is not None:
-        yield conn
-        return
-    if conn_factory is None:
-        yield None
-        return
-
-    resource = conn_factory()
-    if hasattr(resource, "__enter__") and hasattr(resource, "__exit__"):
-        with resource as managed_conn:
-            yield managed_conn
-            commit_fn = getattr(managed_conn, "commit", None)
-            if callable(commit_fn):
-                commit_fn()
-        return
-
-    try:
-        yield resource
-        commit_fn = getattr(resource, "commit", None)
-        if callable(commit_fn):
-            commit_fn()
-    except Exception:
-        rollback_fn = getattr(resource, "rollback", None)
-        if callable(rollback_fn):
-            rollback_fn()
-        raise
-    finally:
-        close_fn = getattr(resource, "close", None)
-        if callable(close_fn):
-            close_fn()
-
-
-def _call_supported(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Call `fn` forwarding only keyword arguments accepted by its signature."""
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return fn(*args, **kwargs)
-    accepts_var_kw = any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
-    )
-    if accepts_var_kw:
-        return fn(*args, **kwargs)
-    filtered = {key: value for key, value in kwargs.items() if key in sig.parameters}
-    return fn(*args, **filtered)
 
 
 def _load_alive_subdomain_urls(*, dsn: str | None = None, conn: Any | None = None) -> list[str]:
@@ -542,7 +475,12 @@ def run_discovery_and_seeding(
     errors: list[str] = []
     discovered_items: list[DiscoveredSubdomain] = []
 
-    with _managed_discovery_connection(conn=conn, conn_factory=conn_factory) as active_conn:
+    conn_ctx = (
+        use_db(conn=conn, conn_factory=conn_factory, ensure_schema=False)
+        if (conn is not None or conn_factory is not None)
+        else nullcontext(None)
+    )
+    with conn_ctx as active_conn:
         db_kwargs: dict[str, Any] = (
             {"conn": active_conn} if active_conn is not None else {"dsn": dsn}
         )
@@ -567,7 +505,7 @@ def run_discovery_and_seeding(
 
         if do_discover_subdomains:
             discovered_items = list(
-                _call_supported(
+                call_with_supported_kwargs(
                     active_discover,
                     include_crtsh=include_crtsh,
                     include_db=include_db,
@@ -583,7 +521,7 @@ def run_discovery_and_seeding(
             subdomains_alive = sum(1 for item in discovered_items if item.is_alive)
             if discovered_items:
                 subdomains_saved = int(
-                    _call_supported(active_save, discovered_items, **db_kwargs)
+                    call_with_supported_kwargs(active_save, discovered_items, **db_kwargs)
                 )
             subdomain_seeds_inserted = int(
                 seed_frontier_from_discovered_subdomains(
@@ -600,7 +538,7 @@ def run_discovery_and_seeding(
                 **db_kwargs,
             )
             if base_urls:
-                harvested_urls, harvest_summary = _call_supported(
+                harvested_urls, harvest_summary = call_with_supported_kwargs(
                     active_harvest,
                     base_urls,
                     concurrency=sitemap_concurrency,

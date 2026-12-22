@@ -21,15 +21,9 @@ from crawler_nlp.url_utils import (
     detect_doc_type,
     extract_subdomain,
     is_allowed_hust_url,
+    is_crawler_trap,
+    is_ssl_certificate_error,
 )
-
-try:
-    from crawler_nlp.url_utils import is_crawler_trap
-except ImportError:  # pragma: no cover - fallback until bee-traps-config lands
-
-    def is_crawler_trap(url: str) -> bool:
-        return False
-
 
 try:
     from lxml import etree as lxml_etree
@@ -57,15 +51,6 @@ _BARE_AMP_BYTES_RE = re.compile(
 )
 _INVALID_XML_CTRL_BYTES_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _XML_START_RE = re.compile(rb"<\?xml\b|<urlset\b|<sitemapindex\b", re.IGNORECASE)
-_SSL_ERROR_MARKERS: tuple[str, ...] = (
-    "certificate_verify_failed",
-    "certificate verify failed",
-    "unable to get local issuer certificate",
-    "self-signed certificate",
-    "self signed certificate",
-    "sslcertverificationerror",
-    "tlsv1 alert",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,23 +104,6 @@ def _extract_base_origin(raw_url: str) -> tuple[str, str] | None:
         return None
     netloc = _format_netloc(scheme, hostname, parts.port)
     return hostname, f"{scheme}://{netloc}"
-
-
-def _is_ssl_certificate_error(exc: BaseException) -> bool:
-    """Return True when an exception chain represents a TLS/certificate verification failure."""
-    visited: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in visited:
-        visited.add(id(current))
-        if isinstance(current, (ssl.SSLCertVerificationError, ssl.SSLError)):
-            return True
-        msg = " ".join(str(current).lower().split())
-        if any(marker in msg for marker in _SSL_ERROR_MARKERS):
-            return True
-        if "ssl" in msg and "certificate" in msg:
-            return True
-        current = current.__cause__ or current.__context__
-    return False
 
 
 def _local_name(tag: Any) -> str:
@@ -476,7 +444,7 @@ async def harvest_sitemaps_async(
                             and scheme == "https"
                             and active_client is secure_client
                             and is_allowed_hust_url(current_url)
-                            and _is_ssl_certificate_error(exc)
+                            and is_ssl_certificate_error(exc)
                         )
                         if not can_retry_insecure:
                             return None, f"Failed fetching {current_url}: {exc}"

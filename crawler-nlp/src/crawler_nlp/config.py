@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 DEFAULT_SPA_DOMAINS: tuple[str, ...] = ("sv-ctt.hust.edu.vn",)
@@ -217,30 +217,11 @@ class CrawlerSettings:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize settings into a JSON-compatible dictionary."""
-        return {
-            "max_pages": self.max_pages,
-            "max_depth": self.max_depth,
-            "download_delay": self.download_delay,
-            "concurrent_requests": self.concurrent_requests,
-            "tika_base_url": self.tika_base_url,
-            "tika_timeout_seconds": self.tika_timeout_seconds,
-            "max_attachment_bytes": self.max_attachment_bytes,
-            "search_service_base_url": self.search_service_base_url,
-            "internal_api_key": self.internal_api_key,
-            "spa_domains": list(self.spa_domains),
-            "allow_insecure_ssl_domains": list(self.allow_insecure_ssl_domains),
-            "custom_ca_bundle": self.custom_ca_bundle,
-            "seed_urls": list(self.seed_urls),
-            "crawl_interval_minutes": self.crawl_interval_minutes,
-            "enable_scheduler": self.enable_scheduler,
-            "global_concurrent_requests": self.global_concurrent_requests,
-            "per_domain_concurrent_requests": self.per_domain_concurrent_requests,
-            "max_pages_per_subdomain": self.max_pages_per_subdomain,
-            "crawl_workers": self.crawl_workers,
-            "tika_concurrency": self.tika_concurrency,
-            "wave_size": self.wave_size,
-            "allow_insecure_ssl_fallback_hust": self.allow_insecure_ssl_fallback_hust,
-        }
+        data = asdict(self)
+        data["spa_domains"] = list(self.spa_domains)
+        data["allow_insecure_ssl_domains"] = list(self.allow_insecure_ssl_domains)
+        data["seed_urls"] = list(self.seed_urls)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CrawlerSettings:

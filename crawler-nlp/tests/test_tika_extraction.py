@@ -16,13 +16,11 @@ from crawler_nlp.tika_client import (
     TikaExtractedDocument,
     TikaExtractionError,
     build_scanned_fallback_content,
-    clean_filename_to_title,
-    detect_attachment_type,
     extract_attachment_document,
     is_scanned_pdf,
     resolve_attachment_title,
-    should_skip_attachment,
 )
+from crawler_nlp.url_utils import clean_filename_to_title, detect_doc_type
 
 
 def build_minimal_pdf(pages_text: Sequence[str], *, title: str | None = None) -> bytes:
@@ -134,36 +132,38 @@ def _extract_from_minimal_pdf(pdf_bytes: bytes) -> tuple[str, int, str | None]:
     return "\n".join(unescaped_chunks), n_pages, dc_title
 
 
-def test_supported_types_and_skip_media_or_oversized_attachments() -> None:
+def test_supported_types_and_url_utils_attachment_detection() -> None:
     assert SUPPORTED_ATTACHMENT_TYPES == frozenset({"pdf", "docx", "doc", "xlsx", "pptx", "txt"})
     assert DEFAULT_MAX_ATTACHMENT_BYTES == 30 * 1024 * 1024
 
     for ext in ("pdf", "docx", "doc", "xlsx", "pptx", "txt", "PDF", "DOCX"):
         url = f"https://hust.edu.vn/uploads/2026/tai_lieu.{ext}?download=1"
-        assert detect_attachment_type(url) == ext.lower()
-        assert should_skip_attachment(url, content_length=1024) == (False, None)
+        assert detect_doc_type(url) == ext.lower()
 
     # Dynamic download URL resolved via Content-Type / Content-Disposition
     assert (
-        detect_attachment_type(
+        detect_doc_type(
             "https://ctt.hust.edu.vn/download.php?id=123",
             content_type="application/pdf; charset=binary",
         )
         == "pdf"
     )
     assert (
-        detect_attachment_type(
+        detect_doc_type(
             "https://ctt.hust.edu.vn/download?id=99",
             content_type="application/octet-stream",
             content_disposition="attachment; filename*=UTF-8''Ke_hoach_K70.xlsx",
         )
         == "xlsx"
     )
-    assert should_skip_attachment(
-        "https://ctt.hust.edu.vn/download.php?id=123",
-        content_type="application/pdf",
-        content_length=500_000,
-    ) == (False, None)
+    # OOXML (.docx) served as application/zip must still be detected as docx
+    assert (
+        detect_doc_type(
+            "https://ctt.hust.edu.vn/files/bieu_mau.docx",
+            content_type="application/zip",
+        )
+        == "docx"
+    )
 
     # Media extensions (image / video / audio) and static archives must be skipped
     for media_url in (
@@ -176,49 +176,11 @@ def test_supported_types_and_skip_media_or_oversized_attachments() -> None:
         "https://hust.edu.vn/audio/record.wav",
         "https://hust.edu.vn/assets/archive.zip",
     ):
-        assert detect_attachment_type(media_url) is None
-        skipped, reason = should_skip_attachment(media_url, content_length=512)
-        assert skipped is True
-        assert reason is not None
+        assert detect_doc_type(media_url) is None
 
     # Media Content-Types must be skipped even without file extension in URL
-    for mime in ("image/jpeg", "image/png; charset=utf-8", "video/mp4", "audio/mpeg", "text/html"):
-        assert detect_attachment_type("https://hust.edu.vn/blob?id=1", content_type=mime) is None
-        skipped, reason = should_skip_attachment(
-            "https://hust.edu.vn/blob?id=1",
-            content_type=mime,
-            content_length=100,
-        )
-        assert skipped is True
-        assert reason is not None
-
-    # Configurable max_bytes (20MB - 50MB and exact boundary)
-    limit_30mb = DEFAULT_MAX_ATTACHMENT_BYTES
-    assert should_skip_attachment(
-        "https://hust.edu.vn/files/ok.pdf",
-        content_length=limit_30mb,
-    ) == (False, None)
-    skipped_over, reason_over = should_skip_attachment(
-        "https://hust.edu.vn/files/too-big.pdf",
-        content_length=limit_30mb + 1,
-    )
-    assert skipped_over is True
-    assert "exceeds" in (reason_over or "")
-
-    limit_20mb = 20 * 1024 * 1024
-    limit_50mb = 50 * 1024 * 1024
-    assert should_skip_attachment(
-        "https://hust.edu.vn/files/mid.pdf",
-        content_length=25 * 1024 * 1024,
-        max_bytes=limit_20mb,
-    )[0] is True
-    assert should_skip_attachment(
-        "https://hust.edu.vn/files/mid.pdf",
-        content_length=45 * 1024 * 1024,
-        max_bytes=limit_50mb,
-    ) == (False, None)
-    with pytest.raises(ValueError):
-        should_skip_attachment("https://hust.edu.vn/files/a.pdf", max_bytes=0)
+    for mime in ("image/jpeg", "image/png; charset=utf-8", "video/mp4", "audio/mpeg"):
+        assert detect_doc_type("https://hust.edu.vn/blob?id=1", content_type=mime) is None
 
 
 def test_clean_filename_and_title_fallback_order() -> None:

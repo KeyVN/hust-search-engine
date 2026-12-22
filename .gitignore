@@ -38,3 +38,4 @@ exports/
 # Local Agent Scratch (optional: remove if you want tickets tracked in git)
 .scratch/
 graphify-out/
+.archify/

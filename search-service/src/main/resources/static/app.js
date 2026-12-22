@@ -227,28 +227,16 @@
   }
 
   /**
-   * Normalize facet arrays or object maps from /api/facets safely.
-   * Supports [{ value, count }], [{ name, count }], [{ key, count }], [{ label, count }], or { key: count }.
+   * Normalize facet buckets from /api/facets (server returns sorted [{ value, count }]).
    */
   function normalizeFacetEntries(raw) {
-    if (!raw) return [];
-    let list = [];
-    if (Array.isArray(raw)) {
-      list = raw
-        .map((item) => {
-          if (!item || typeof item !== 'object') return null;
-          const val = item.value ?? item.name ?? item.key ?? item.label ?? '';
-          const count = Number(item.count ?? item.docCount ?? 0);
-          if (!val) return null;
-          return { value: String(val), count: Number.isNaN(count) ? 0 : count };
-        })
-        .filter(Boolean);
-    } else if (typeof raw === 'object') {
-      list = Object.entries(raw)
-        .filter(([k]) => Boolean(k))
-        .map(([k, v]) => ({ value: String(k), count: Number(v) || 0 }));
-    }
-    return list.sort((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((item) => item && typeof item === 'object' && item.value)
+      .map((item) => ({
+        value: String(item.value),
+        count: Number(item.count) || 0
+      }));
   }
 
   // --- URL State Synchronization ---
@@ -262,7 +250,7 @@
       fromDate: (params.get('fromDate') || '').trim(),
       toDate: (params.get('toDate') || '').trim(),
       page: clampInt(params.get('page'), 0, 10000, DEFAULT_STATE.page),
-      size: clampInt(params.get('size'), 1, 100, DEFAULT_STATE.size),
+      size: clampInt(params.get('size'), 1, 50, DEFAULT_STATE.size),
       useSynonyms: parseBool(params.get('useSynonyms'), DEFAULT_STATE.useSynonyms),
       usePrf: parseBool(params.get('usePrf'), DEFAULT_STATE.usePrf),
       prfK: clampInt(params.get('prfK'), 1, 20, DEFAULT_STATE.prfK),
@@ -533,10 +521,7 @@
     // DocType chips
     el.doctypeFacetList.textContent = '';
     if (facetsData.docTypes.length === 0) {
-      const span = document.createElement('span');
-      span.className = 'muted-text';
-      span.textContent = 'Chưa có dữ liệu loại tệp';
-      el.doctypeFacetList.appendChild(span);
+      setStatusMessage(el.doctypeFacetList, 'muted-text', 'Chưa có dữ liệu loại tệp');
     } else {
       facetsData.docTypes.forEach(({ value, count }) => {
         const btn = document.createElement('button');
@@ -689,10 +674,7 @@
     container.textContent = '';
     const list = Array.isArray(tokens) ? tokens.filter(Boolean) : [];
     if (list.length === 0) {
-      const span = document.createElement('span');
-      span.className = 'debug-empty';
-      span.textContent = emptyLabel;
-      container.appendChild(span);
+      setStatusMessage(container, 'debug-empty', emptyLabel);
       return;
     }
     list.forEach((token) => {
@@ -930,9 +912,7 @@
   }
 
   function toAsciiLowerChar(ch) {
-    if (ch === 'đ' || ch === 'Đ') return 'd';
-    const base = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    return (base.charAt(0) || ch).toLowerCase();
+    return (stripVietnameseDiacritics(ch).charAt(0) || ch).toLowerCase();
   }
 
   function buildHighlightedSuggestionFragment(text, rawQuery) {
@@ -1190,9 +1170,7 @@
       state.q = '';
       state.page = 0;
       el.searchInput.focus();
-      if (!hasActiveFilters()) {
-        executeSearch();
-      }
+      executeSearch();
     });
 
     el.sampleChips.forEach((chip) => {
@@ -1220,72 +1198,51 @@
       });
     });
 
-    el.toggleSynonyms.addEventListener('change', () => {
-      state.useSynonyms = el.toggleSynonyms.checked;
-      state.page = 0;
-      if (state.q || hasActiveFilters()) {
-        executeSearch();
-      } else {
-        syncControlsFromState();
-      }
-    });
-
-    el.togglePrf.addEventListener('change', () => {
-      state.usePrf = el.togglePrf.checked;
-      state.page = 0;
-      if (state.q || hasActiveFilters()) {
-        executeSearch();
-      } else {
-        syncControlsFromState();
-      }
-    });
-
-    const handlePrfKChange = (rawVal) => {
-      state.prfK = clampInt(rawVal, 1, 20, DEFAULT_STATE.prfK);
-      el.rangePrfK.value = String(state.prfK);
-      el.inputPrfK.value = String(state.prfK);
-      state.page = 0;
-      if (state.usePrf && (state.q || hasActiveFilters())) {
-        executeSearch();
-      }
+    const bindIrToggle = (checkboxEl, key) => {
+      checkboxEl.addEventListener('change', () => {
+        state[key] = checkboxEl.checked;
+        state.page = 0;
+        if (state.q || hasActiveFilters()) {
+          executeSearch();
+        } else {
+          syncControlsFromState();
+        }
+      });
     };
 
-    const handlePrfMChange = (rawVal) => {
-      state.prfM = clampInt(rawVal, 1, 15, DEFAULT_STATE.prfM);
-      el.rangePrfM.value = String(state.prfM);
-      el.inputPrfM.value = String(state.prfM);
-      state.page = 0;
-      if (state.usePrf && (state.q || hasActiveFilters())) {
-        executeSearch();
-      }
+    bindIrToggle(el.toggleSynonyms, 'useSynonyms');
+    bindIrToggle(el.togglePrf, 'usePrf');
+
+    const bindPrfParam = (key, rangeEl, inputEl, min, max) => {
+      const applyChange = (rawVal) => {
+        state[key] = clampInt(rawVal, min, max, DEFAULT_STATE[key]);
+        rangeEl.value = String(state[key]);
+        inputEl.value = String(state[key]);
+        state.page = 0;
+        if (state.usePrf && (state.q || hasActiveFilters())) {
+          executeSearch();
+        }
+      };
+      rangeEl.addEventListener('change', () => applyChange(rangeEl.value));
+      rangeEl.addEventListener('input', () => { inputEl.value = rangeEl.value; });
+      inputEl.addEventListener('change', () => applyChange(inputEl.value));
     };
 
-    el.rangePrfK.addEventListener('change', () => handlePrfKChange(el.rangePrfK.value));
-    el.rangePrfK.addEventListener('input', () => { el.inputPrfK.value = el.rangePrfK.value; });
-    el.inputPrfK.addEventListener('change', () => handlePrfKChange(el.inputPrfK.value));
-
-    el.rangePrfM.addEventListener('change', () => handlePrfMChange(el.rangePrfM.value));
-    el.rangePrfM.addEventListener('input', () => { el.inputPrfM.value = el.rangePrfM.value; });
-    el.inputPrfM.addEventListener('change', () => handlePrfMChange(el.inputPrfM.value));
+    bindPrfParam('prfK', el.rangePrfK, el.inputPrfK, 1, 20);
+    bindPrfParam('prfM', el.rangePrfM, el.inputPrfM, 1, 15);
 
     // Filters
-    el.filterSubdomain.addEventListener('change', () => {
-      state.subdomain = el.filterSubdomain.value;
-      state.page = 0;
-      executeSearch();
-    });
+    const bindFilterChange = (inputEl, key) => {
+      inputEl.addEventListener('change', () => {
+        state[key] = inputEl.value;
+        state.page = 0;
+        executeSearch();
+      });
+    };
 
-    el.filterFromDate.addEventListener('change', () => {
-      state.fromDate = el.filterFromDate.value;
-      state.page = 0;
-      executeSearch();
-    });
-
-    el.filterToDate.addEventListener('change', () => {
-      state.toDate = el.filterToDate.value;
-      state.page = 0;
-      executeSearch();
-    });
+    bindFilterChange(el.filterSubdomain, 'subdomain');
+    bindFilterChange(el.filterFromDate, 'fromDate');
+    bindFilterChange(el.filterToDate, 'toDate');
 
     el.clearFiltersBtn.addEventListener('click', () => {
       state.subdomain = '';
@@ -1297,7 +1254,7 @@
     });
 
     el.pageSizeSelect.addEventListener('change', () => {
-      state.size = clampInt(el.pageSizeSelect.value, 1, 100, DEFAULT_STATE.size);
+      state.size = clampInt(el.pageSizeSelect.value, 1, 50, DEFAULT_STATE.size);
       state.page = 0;
       executeSearch();
     });

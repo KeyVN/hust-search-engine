@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 import hashlib
 import re
+import ssl
 import unicodedata
+from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 HASH_ROUTED_SPA_HOSTS: frozenset[str] = frozenset({"sv-ctt.hust.edu.vn"})
@@ -244,14 +247,25 @@ def extract_filename_from_disposition(content_disposition: str | None) -> str | 
     return None
 
 
-def extract_filename(url: str, content_disposition: str | None = None) -> str | None:
-    """Extract filename from Content-Disposition header or URL path."""
+def compute_content_hash(title_raw: str, content_raw: str) -> str:
+    """Compute SHA-256 content_hash shared across spider, ingest_json, and tika_client."""
+    return hashlib.sha256(f"{title_raw}\n{content_raw}".encode("utf-8")).hexdigest()
+
+
+def extract_filename(url_or_filename: str, content_disposition: str | None = None) -> str | None:
+    """Extract sanitized filename from Content-Disposition header, URL path, or local path."""
     disp_name = extract_filename_from_disposition(content_disposition)
     if disp_name:
         return disp_name
-    path = urlsplit(url).path
-    segment = unquote(path).strip().rstrip("/").rsplit("/", 1)[-1]
-    return segment or None
+    raw = (url_or_filename or "").strip()
+    if not raw:
+        return None
+    # Guard against Windows drive letters like "C:\..." being misread as URL schemes.
+    path = urlsplit(raw).path if ("://" in raw or raw.startswith("//")) else raw
+    decoded = unquote(path).replace("\\", "/").strip().rstrip("/")
+    if not decoded:
+        return None
+    return decoded.rsplit("/", 1)[-1].strip() or None
 
 
 def detect_doc_type(
@@ -563,6 +577,67 @@ def _is_trap_path_and_query(path: str, query: str) -> bool:
             if parsed is not None and parsed > _TRAP_MAX_OFFSET:
                 return True
 
+    return False
+
+
+_SSL_ERROR_MARKERS: tuple[str, ...] = (
+    "certificate_verify_failed",
+    "certificate verify failed",
+    "unable to get local issuer certificate",
+    "self-signed certificate",
+    "self signed certificate",
+    "certificate has expired",
+    "unable to verify the first certificate",
+    "err_cert_authority_invalid",
+    "err_cert_invalid",
+    "err_cert_common_name_invalid",
+    "err_cert_date_invalid",
+    "[ssl:",
+    "ssl: ",
+    "sslerror",
+    "tls handshake",
+    "tlsv1",
+    "tlsv1 alert",
+)
+
+
+def is_ssl_certificate_error(exc: Any) -> bool:
+    """Return True when an exception or Twisted Failure chain represents a TLS/cert failure."""
+    queue: list[Any] = [exc]
+    seen: set[int] = set()
+    while queue:
+        current = queue.pop(0)
+        if current is None:
+            continue
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+
+        if type(current).__name__ == "Failure" and hasattr(current, "value"):
+            queue.append(current.value)
+            continue
+
+        if isinstance(current, (ssl.SSLCertVerificationError, ssl.SSLError)):
+            return True
+        if type(current).__module__.startswith("OpenSSL.SSL"):
+            return True
+
+        msg = " ".join(f"{type(current).__name__}: {current}".lower().split())
+        if any(marker in msg for marker in _SSL_ERROR_MARKERS):
+            return True
+        if "ssl" in msg and "certificate" in msg:
+            return True
+
+        reasons = getattr(current, "reasons", None)
+        if isinstance(reasons, Iterable) and not isinstance(reasons, (str, bytes)):
+            queue.extend(reasons)
+        cause = getattr(current, "__cause__", None)
+        if cause is not None:
+            queue.append(cause)
+        context = getattr(current, "__context__", None)
+        if context is not None:
+            queue.append(context)
     return False
 
 

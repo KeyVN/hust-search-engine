@@ -1,118 +1,24 @@
 from __future__ import annotations
 
-import hashlib
 import posixpath
-import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 
 import httpx
 
-SUPPORTED_ATTACHMENT_TYPES: frozenset[str] = frozenset(
-    {"pdf", "docx", "doc", "xlsx", "pptx", "txt"}
+from crawler_nlp.link_processing import normalize_inline_text
+from crawler_nlp.url_utils import (
+    DOCUMENT_EXTENSIONS,
+    clean_filename_to_title,
+    compute_content_hash,
+    extract_filename,
 )
+
+SUPPORTED_ATTACHMENT_TYPES: frozenset[str] = DOCUMENT_EXTENSIONS
 DEFAULT_MAX_ATTACHMENT_BYTES: int = 30 * 1024 * 1024  # 30 MB
-
-_MEDIA_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        # Images
-        "jpg",
-        "jpeg",
-        "png",
-        "gif",
-        "webp",
-        "svg",
-        "bmp",
-        "ico",
-        "tiff",
-        "tif",
-        "avif",
-        "heic",
-        "heif",
-        # Video
-        "mp4",
-        "avi",
-        "mov",
-        "wmv",
-        "flv",
-        "mkv",
-        "webm",
-        "m4v",
-        "mpeg",
-        "mpg",
-        "3gp",
-        # Audio
-        "mp3",
-        "wav",
-        "ogg",
-        "aac",
-        "flac",
-        "m4a",
-        "wma",
-        "opus",
-        "mid",
-        "midi",
-    }
-)
-
-_UNSUPPORTED_ASSET_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        "css",
-        "js",
-        "mjs",
-        "map",
-        "woff",
-        "woff2",
-        "ttf",
-        "otf",
-        "eot",
-        "zip",
-        "rar",
-        "7z",
-        "tar",
-        "gz",
-        "bz2",
-        "xz",
-        "exe",
-        "msi",
-        "dmg",
-        "apk",
-        "iso",
-        "bin",
-    }
-)
-
-_MIME_TO_DOC_TYPE: dict[str, str] = {
-    "application/pdf": "pdf",
-    "application/x-pdf": "pdf",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
-    "application/msword": "doc",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
-    "text/plain": "txt",
-}
-
-_UNSUPPORTED_MIME_TYPES: frozenset[str] = frozenset(
-    {
-        "text/html",
-        "application/xhtml+xml",
-        "text/css",
-        "text/javascript",
-        "application/javascript",
-        "application/x-javascript",
-        "application/zip",
-        "application/x-zip-compressed",
-        "application/x-rar-compressed",
-        "application/vnd.rar",
-        "application/x-7z-compressed",
-        "application/x-tar",
-        "application/gzip",
-        "application/x-msdownload",
-    }
-)
 
 _CREATED_DATE_KEYS: tuple[str, ...] = (
     "dcterms:created",
@@ -153,67 +59,8 @@ class TikaExtractedDocument:
     published_at: datetime | None
 
 
-def _normalize_inline_text(value: str) -> str:
-    collapsed = re.sub(r"\s+", " ", value).strip()
-    return unicodedata.normalize("NFC", collapsed)
-
-
-def _normalize_mime_type(content_type: str | None) -> str:
-    if not content_type:
-        return ""
-    return content_type.split(";", 1)[0].strip().lower()
-
-
-def _extract_filename(url_or_filename: str) -> str:
-    raw = (url_or_filename or "").strip()
-    if not raw:
-        return ""
-
-    # Guard against Windows drive letters like "C:\..." being misread as URL schemes.
-    if "://" in raw or raw.startswith("//"):
-        path = urlsplit(raw).path
-    else:
-        path = raw
-
-    decoded = unquote(path).replace("\\", "/").rstrip("/")
-    if not decoded:
-        return ""
-    return decoded.rsplit("/", 1)[-1].strip()
-
-
-def _extract_extension(url_or_filename: str) -> str:
-    filename = _extract_filename(url_or_filename)
-    if not filename:
-        return ""
-    _, ext = posixpath.splitext(filename)
-    return ext.lstrip(".").lower()
-
-
-def _parse_content_disposition_filename(content_disposition: str | None) -> str | None:
-    if not content_disposition:
-        return None
-
-    rfc5987 = re.search(
-        r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)",
-        content_disposition,
-    )
-    if rfc5987:
-        decoded = unquote(rfc5987.group(1).strip().strip('"'))
-        return _extract_filename(decoded) or None
-
-    quoted = re.search(r'filename\s*=\s*"([^"]+)"', content_disposition, flags=re.IGNORECASE)
-    if quoted:
-        return _extract_filename(quoted.group(1)) or None
-
-    bare = re.search(r"filename\s*=\s*([^;\s]+)", content_disposition, flags=re.IGNORECASE)
-    if bare:
-        return _extract_filename(bare.group(1)) or None
-
-    return None
-
-
 def _build_content_disposition(filename: str) -> str | None:
-    cleaned = _extract_filename(filename).replace("\r", "").replace("\n", "").replace('"', "")
+    cleaned = (extract_filename(filename) or "").replace("\r", "").replace("\n", "").replace('"', "")
     if not cleaned:
         return None
 
@@ -237,74 +84,6 @@ def _build_content_disposition(filename: str) -> str | None:
         return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}'
 
 
-def detect_attachment_type(
-    url: str,
-    *,
-    content_type: str | None = None,
-    content_disposition: str | None = None,
-) -> str | None:
-    """Detect supported attachment doc_type ('pdf'|'docx'|'doc'|'xlsx'|'pptx'|'txt') or None."""
-    mime = _normalize_mime_type(content_type)
-    if mime:
-        if mime.startswith(("image/", "video/", "audio/", "font/")) or mime in _UNSUPPORTED_MIME_TYPES:
-            return None
-        if mime in _MIME_TO_DOC_TYPE:
-            return _MIME_TO_DOC_TYPE[mime]
-
-    disp_filename = _parse_content_disposition_filename(content_disposition)
-    if disp_filename:
-        disp_ext = _extract_extension(disp_filename)
-        if disp_ext in SUPPORTED_ATTACHMENT_TYPES:
-            return disp_ext
-        if disp_ext in _MEDIA_EXTENSIONS or disp_ext in _UNSUPPORTED_ASSET_EXTENSIONS:
-            return None
-
-    url_ext = _extract_extension(url)
-    if url_ext in SUPPORTED_ATTACHMENT_TYPES:
-        return url_ext
-    return None
-
-
-def should_skip_attachment(
-    url: str,
-    *,
-    content_length: int | None = None,
-    content_type: str | None = None,
-    max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
-) -> tuple[bool, str | None]:
-    """Return (True, reason) for media/unsupported assets or oversized files, else (False, None)."""
-    if max_bytes <= 0:
-        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
-
-    mime = _normalize_mime_type(content_type)
-    if mime:
-        if mime.startswith(("image/", "video/", "audio/")):
-            return True, f"media content-type: {mime}"
-        if mime.startswith("font/") or mime in _UNSUPPORTED_MIME_TYPES:
-            return True, f"unsupported content-type: {mime}"
-
-    ext = _extract_extension(url)
-    if ext in _MEDIA_EXTENSIONS:
-        return True, f"media extension: .{ext}"
-    if ext in _UNSUPPORTED_ASSET_EXTENSIONS:
-        return True, f"unsupported extension: .{ext}"
-
-    if content_length is not None and content_length > max_bytes:
-        return True, f"content_length {content_length} exceeds max_bytes {max_bytes}"
-
-    return False, None
-
-
-def clean_filename_to_title(url_or_filename: str) -> str:
-    """Decode URL/path, drop directory and extension, and normalize '-'/'_' to spaces."""
-    filename = _extract_filename(url_or_filename)
-    if not filename:
-        return ""
-    stem, _ = posixpath.splitext(filename)
-    spaced = re.sub(r"[-_]+", " ", stem)
-    return _normalize_inline_text(spaced)
-
-
 def resolve_attachment_title(
     dc_title: str | None,
     anchor_text: str | None,
@@ -313,7 +92,7 @@ def resolve_attachment_title(
     """Resolve attachment title in strict priority: dc:title -> anchor_text -> cleaned filename."""
     for candidate in (dc_title, anchor_text):
         if isinstance(candidate, str):
-            normalized = _normalize_inline_text(candidate)
+            normalized = normalize_inline_text(candidate)
             if normalized:
                 return normalized
     return clean_filename_to_title(filename_or_url)
@@ -340,13 +119,13 @@ def build_scanned_fallback_content(
     anchor_text: str | None,
 ) -> str:
     """Build non-empty fallback text from title, anchor text, and filename metadata."""
-    raw_filename = _extract_filename(filename_or_url)
+    raw_filename = extract_filename(filename_or_url) or ""
     cleaned_filename = clean_filename_to_title(filename_or_url)
 
     parts: list[str] = []
     seen: set[str] = set()
     for candidate in (title, anchor_text or "", cleaned_filename, raw_filename):
-        normalized = _normalize_inline_text(candidate)
+        normalized = normalize_inline_text(candidate)
         if not normalized:
             continue
         key = normalized.casefold()
@@ -355,7 +134,7 @@ def build_scanned_fallback_content(
             parts.append(normalized)
 
     if not parts:
-        fallback = _normalize_inline_text(filename_or_url)
+        fallback = normalize_inline_text(filename_or_url)
         return fallback or "Tài liệu đính kèm"
 
     return "\n".join(parts)
@@ -390,7 +169,7 @@ def _parse_tika_str(value: Any) -> str | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, str):
-        normalized = _normalize_inline_text(value)
+        normalized = normalize_inline_text(value)
         return normalized or None
     if isinstance(value, (list, tuple)):
         for item in value:
@@ -542,7 +321,7 @@ def extract_attachment_document(
     if normalized_type not in SUPPORTED_ATTACHMENT_TYPES:
         raise ValueError(f"Unsupported attachment doc_type: {doc_type!r}")
 
-    filename = _extract_filename(url_or_filename)
+    filename = extract_filename(url_or_filename) or ""
     tika_result = client.extract(
         raw_bytes,
         filename=filename or None,
@@ -555,7 +334,7 @@ def extract_attachment_document(
         url_or_filename,
     )
     if not title_raw:
-        title_raw = _normalize_inline_text(url_or_filename) or f"Tài liệu {normalized_type.upper()}"
+        title_raw = normalize_inline_text(url_or_filename) or f"Tài liệu {normalized_type.upper()}"
 
     is_scanned = False
     if normalized_type == "pdf" and is_scanned_pdf(tika_result.text, tika_result.n_pages):
@@ -575,9 +354,7 @@ def extract_attachment_document(
             )
 
     # Hash format matches crawler_nlp.ingest_json.prepare_document.
-    content_hash = hashlib.sha256(
-        f"{title_raw}\n{content_raw}".encode("utf-8")
-    ).hexdigest()
+    content_hash = compute_content_hash(title_raw, content_raw)
 
     return TikaExtractedDocument(
         doc_type=normalized_type,

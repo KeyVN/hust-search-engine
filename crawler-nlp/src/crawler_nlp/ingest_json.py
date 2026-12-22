@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -26,7 +25,12 @@ from crawler_nlp.link_processing import (
     normalize_inline_text,
 )
 from crawler_nlp.nlp import normalize_and_tokenize, strip_vietnamese_diacritics
-from crawler_nlp.url_utils import canonicalize_url, compute_doc_id, extract_subdomain
+from crawler_nlp.url_utils import (
+    canonicalize_url,
+    compute_content_hash,
+    compute_doc_id,
+    extract_subdomain,
+)
 
 MAX_BATCH_SIZE = 100
 _SAPO_ITEM_KEYS: tuple[str, ...] = ("sapo", "meta_description", "description", "summary")
@@ -125,9 +129,7 @@ def prepare_document(
         body_raw=raw_content,
         inlink_text_raw=inlink_text_raw,
     )
-    content_hash = hashlib.sha256(
-        f"{fields.title_raw}\n{raw_content}".encode("utf-8")
-    ).hexdigest()
+    content_hash = compute_content_hash(fields.title_raw, raw_content)
 
     ts = crawled_at or datetime.now(timezone.utc)
     return PreparedDocument(

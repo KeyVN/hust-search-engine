@@ -297,13 +297,29 @@ def test_migration_preserves_existing_data_in_documents_links_and_partial_fronti
             subdomain VARCHAR(255) PRIMARY KEY,
             base_url TEXT NOT NULL,
             discovery_source VARCHAR(64) NOT NULL,
-            is_alive BOOLEAN NOT NULL DEFAULT TRUE
+            is_alive BOOLEAN NOT NULL DEFAULT TRUE,
+            http_status INT,
+            requires_insecure_ssl BOOLEAN NOT NULL DEFAULT FALSE,
+            is_spa BOOLEAN NOT NULL DEFAULT FALSE,
+            has_sitemap BOOLEAN NOT NULL DEFAULT FALSE,
+            last_probed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE crawl_frontier (
             doc_id CHAR(64) PRIMARY KEY,
             canonical_url TEXT UNIQUE NOT NULL,
             subdomain VARCHAR(255) NOT NULL,
-            status VARCHAR(16) NOT NULL DEFAULT 'PENDING'
+            depth INT NOT NULL DEFAULT 0 CHECK (depth >= 0),
+            priority INT NOT NULL DEFAULT 0,
+            discovery_source VARCHAR(32) NOT NULL DEFAULT 'seed',
+            status VARCHAR(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'LEASED', 'DONE', 'FAILED', 'SKIPPED')),
+            leased_by VARCHAR(128),
+            lease_expires_at TIMESTAMPTZ,
+            retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+            last_error TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         """
     )
@@ -594,3 +610,23 @@ def test_ensure_schema_once_serializes_concurrent_calls_and_caches_pg_dsn(
         assert extra_conn.commits == 0
     finally:
         db_module._MIGRATED_PG_DSNS.discard(test_dsn)
+
+
+def test_use_db_rolls_back_and_closes_non_cm_factory_connection_on_error() -> None:
+    events: list[str] = []
+
+    class _PlainConnection:
+        def commit(self) -> None:
+            events.append("commit")
+
+        def rollback(self) -> None:
+            events.append("rollback")
+
+        def close(self) -> None:
+            events.append("close")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with db_module.use_db(conn_factory=_PlainConnection, ensure_schema=False):
+            raise RuntimeError("boom")
+
+    assert events == ["rollback", "close"]

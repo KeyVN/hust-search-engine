@@ -4,7 +4,7 @@ import os
 import threading
 import weakref
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import psycopg
 
@@ -24,16 +24,6 @@ FRONTIER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS base_url TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS discovery_source VARCHAR(64) NOT NULL DEFAULT 'seed'",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS is_alive BOOLEAN NOT NULL DEFAULT TRUE",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS http_status INT",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS requires_insecure_ssl BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS is_spa BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS has_sitemap BOOLEAN NOT NULL DEFAULT FALSE",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS last_probed_at TIMESTAMPTZ",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ",
-    "ALTER TABLE discovered_subdomains ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
     "CREATE INDEX IF NOT EXISTS idx_discovered_subdomains_alive ON discovered_subdomains (is_alive)",
     """
     CREATE TABLE IF NOT EXISTS crawl_frontier (
@@ -52,18 +42,6 @@ FRONTIER_SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS canonical_url TEXT",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS subdomain VARCHAR(255) NOT NULL DEFAULT ''",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS depth INT NOT NULL DEFAULT 0 CHECK (depth >= 0)",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS priority INT NOT NULL DEFAULT 0",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS discovery_source VARCHAR(32) NOT NULL DEFAULT 'seed'",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS status VARCHAR(16) NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'LEASED', 'DONE', 'FAILED', 'SKIPPED'))",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS leased_by VARCHAR(128)",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0 CHECK (retry_count >= 0)",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS last_error TEXT",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ",
-    "ALTER TABLE crawl_frontier ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
     "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_status_subdomain_priority ON crawl_frontier (status, subdomain, priority DESC, depth ASC, created_at ASC)",
     "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_pending_pick ON crawl_frontier (subdomain, priority DESC, depth ASC, created_at ASC) WHERE status = 'PENDING'",
     "CREATE INDEX IF NOT EXISTS idx_crawl_frontier_lease_expires ON crawl_frontier (status, lease_expires_at)",
@@ -186,52 +164,125 @@ def _unwrap_connection(conn: Any) -> Any:
     return conn
 
 
-def _execute_statements(
-    conn: Any,
-    statements: tuple[str, ...],
-    *,
-    mark_migrated: bool = False,
-) -> None:
+def _mark_connection_migrated(conn: Any) -> None:
+    raw_conn = _unwrap_connection(conn)
+    try:
+        _MIGRATED_CONNECTIONS.add(raw_conn)
+    except TypeError:
+        pass
+
+
+def _execute_statements(conn: Any, statements: tuple[str, ...]) -> None:
     with conn.cursor() as cur:
         for stmt in statements:
             cur.execute(stmt)
-    if mark_migrated:
-        raw_conn = _unwrap_connection(conn)
-        try:
-            _MIGRATED_CONNECTIONS.add(raw_conn)
-        except TypeError:
-            pass
 
 
-def _apply_migrations(conn: Any) -> None:
-    _execute_statements(conn, SCHEMA_MIGRATION_STATEMENTS, mark_migrated=True)
+@contextmanager
+def open_from_factory(
+    conn_factory: Callable[[], Any],
+    *,
+    commit: bool = True,
+) -> Iterator[Any]:
+    """Open a connection via a factory, committing on success and rolling back/closing on error."""
+    resource = conn_factory()
+    if hasattr(resource, "__enter__") and hasattr(resource, "__exit__"):
+        with resource as managed_conn:
+            try:
+                yield managed_conn
+                if commit:
+                    commit_fn = getattr(managed_conn, "commit", None)
+                    if callable(commit_fn):
+                        commit_fn()
+            except Exception:
+                rollback_fn = getattr(managed_conn, "rollback", None)
+                if callable(rollback_fn):
+                    rollback_fn()
+                raise
+        return
+
+    try:
+        yield resource
+        if commit:
+            commit_fn = getattr(resource, "commit", None)
+            if callable(commit_fn):
+                commit_fn()
+    except Exception:
+        rollback_fn = getattr(resource, "rollback", None)
+        if callable(rollback_fn):
+            rollback_fn()
+        raise
+    finally:
+        close_fn = getattr(resource, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
-def _run_schema_statements(
-    statements: tuple[str, ...],
-    conn: Any | None = None,
+@contextmanager
+def use_db(
     *,
     dsn: str | None = None,
-    mark_migrated: bool = False,
-) -> None:
-    with _SCHEMA_LOCK:
-        if conn is not None:
-            _execute_statements(conn, statements, mark_migrated=mark_migrated)
-            return
+    conn: Any | None = None,
+    conn_factory: Callable[[], Any] | None = None,
+    ensure_schema: bool = True,
+    commit: bool = True,
+    connect_fn: Callable[[str | None], Any] | None = None,
+) -> Iterator[Any]:
+    """Yield a DB connection; commit/rollback/close only when owned by this helper."""
+    if conn is not None:
+        if ensure_schema:
+            ensure_schema_once(conn)
+        yield conn
+        return
 
-        with connect_db(dsn) as managed_conn:
-            _execute_statements(managed_conn, statements, mark_migrated=mark_migrated)
-            managed_conn.commit()
+    if conn_factory is not None:
+        with open_from_factory(conn_factory, commit=commit) as managed_conn:
+            if ensure_schema:
+                ensure_schema_once(managed_conn)
+            yield managed_conn
+        return
+
+    connector = connect_fn or connect_db
+    with connector(dsn) as managed_conn:
+        if ensure_schema:
+            ensure_schema_once(managed_conn)
+        try:
+            yield managed_conn
+            if commit:
+                managed_conn.commit()
+        except Exception:
+            rollback_fn = getattr(managed_conn, "rollback", None)
+            if callable(rollback_fn):
+                rollback_fn()
+            raise
 
 
 def ensure_schema(conn: Any | None = None, *, dsn: str | None = None) -> None:
     """Idempotently apply PostgreSQL schema for documents, links, and crawl frontier."""
-    _run_schema_statements(SCHEMA_MIGRATION_STATEMENTS, conn, dsn=dsn, mark_migrated=True)
+    with _SCHEMA_LOCK:
+        if conn is not None:
+            _execute_statements(conn, _CORE_SCHEMA_STATEMENTS)
+            ensure_frontier_schema(conn)
+            _mark_connection_migrated(conn)
+            return
+
+        with connect_db(dsn) as managed_conn:
+            _execute_statements(managed_conn, _CORE_SCHEMA_STATEMENTS)
+            ensure_frontier_schema(managed_conn)
+            _mark_connection_migrated(managed_conn)
+            managed_conn.commit()
 
 
 def ensure_frontier_schema(conn: Any | None = None, *, dsn: str | None = None) -> None:
     """Idempotently create and migrate discovered_subdomains and crawl_frontier schema."""
-    _run_schema_statements(FRONTIER_SCHEMA_STATEMENTS, conn, dsn=dsn, mark_migrated=False)
+    with _SCHEMA_LOCK:
+        if conn is not None:
+            _execute_statements(conn, FRONTIER_SCHEMA_STATEMENTS)
+            return
+
+        with connect_db(dsn) as managed_conn:
+            _execute_statements(managed_conn, FRONTIER_SCHEMA_STATEMENTS)
+            managed_conn.commit()
 
 
 def ensure_schema_once(conn: Any) -> None:

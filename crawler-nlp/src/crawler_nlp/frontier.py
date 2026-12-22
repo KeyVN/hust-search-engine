@@ -1,35 +1,22 @@
 from __future__ import annotations
 
-import threading
-import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import crawler_nlp.db as _db_module
-import crawler_nlp.url_utils as _url_utils
 from crawler_nlp.url_utils import (
     canonicalize_url,
     compute_doc_id,
     detect_doc_type,
     extract_subdomain,
     is_allowed_hust_url,
+    is_crawler_trap,
 )
-
-try:
-    from crawler_nlp.url_utils import is_crawler_trap as _imported_is_crawler_trap
-except ImportError:  # pragma: no cover - parallel workspace fallback
-
-    def _imported_is_crawler_trap(url: str) -> bool:
-        return False
-
-
-is_crawler_trap = _imported_is_crawler_trap
 
 connect_db = _db_module.connect_db
 _ORIG_CONNECT_DB = _db_module.connect_db
-_ORIG_ENSURE_FRONTIER_SCHEMA = getattr(_db_module, "ensure_frontier_schema", None)
 
 VALID_FRONTIER_STATUSES: frozenset[str] = frozenset(
     {"PENDING", "LEASED", "DONE", "FAILED", "SKIPPED"}
@@ -41,9 +28,6 @@ DEFAULT_MAX_RETRIES_FAIL = 3
 _DB_CHUNK_SIZE = 200
 _DOCUMENT_LINKS_PAGE_SIZE = 500
 _MAX_ERROR_LENGTH = 4000
-
-_MIGRATION_LOCK = threading.Lock()
-_FRONTIER_MIGRATED_CONNECTIONS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
 
 _LEASE_PICK_CTE_SQL = """
 WITH picked AS (
@@ -111,74 +95,6 @@ class _SubdomainCandidate:
     is_busy: bool
 
 
-def _check_crawler_trap(url: str) -> bool:
-    if is_crawler_trap is not _imported_is_crawler_trap:
-        return bool(is_crawler_trap(url))
-    url_utils_fn = getattr(_url_utils, "is_crawler_trap", None)
-    if callable(url_utils_fn):
-        return bool(url_utils_fn(url))
-    return bool(is_crawler_trap(url))
-
-
-def _ensure_frontier_schema_once(conn: Any) -> None:
-    """Ensure base and frontier schemas exist without redundant DDL per connection."""
-    _db_module.ensure_schema_once(conn)
-    ensure_fn = getattr(_db_module, "ensure_frontier_schema", None)
-    if not callable(ensure_fn):
-        return
-
-    unwrap = getattr(_db_module, "_unwrap_connection", None)
-    raw_conn = unwrap(conn) if callable(unwrap) else conn
-    if ensure_fn is _ORIG_ENSURE_FRONTIER_SCHEMA:
-        migrated_conns = getattr(_db_module, "_MIGRATED_CONNECTIONS", None)
-        try:
-            if migrated_conns is not None and raw_conn in migrated_conns:
-                return
-        except TypeError:
-            pass
-
-    fn_id = id(ensure_fn)
-    with _MIGRATION_LOCK:
-        try:
-            if _FRONTIER_MIGRATED_CONNECTIONS.get(raw_conn) == fn_id:
-                return
-        except TypeError:
-            pass
-
-    ensure_fn(conn)
-
-    with _MIGRATION_LOCK:
-        try:
-            _FRONTIER_MIGRATED_CONNECTIONS[raw_conn] = fn_id
-        except TypeError:
-            pass
-
-
-@contextmanager
-def _open_from_factory(conn_factory: Callable[[], Any]) -> Iterator[Any]:
-    resource = conn_factory()
-    if hasattr(resource, "__enter__") and hasattr(resource, "__exit__"):
-        with resource as managed_conn:
-            yield managed_conn
-            managed_conn.commit()
-        return
-
-    try:
-        yield resource
-        commit_fn = getattr(resource, "commit", None)
-        if callable(commit_fn):
-            commit_fn()
-    except Exception:
-        rollback_fn = getattr(resource, "rollback", None)
-        if callable(rollback_fn):
-            rollback_fn()
-        raise
-    finally:
-        close_fn = getattr(resource, "close", None)
-        if callable(close_fn):
-            close_fn()
-
-
 @contextmanager
 def _use_db(
     *,
@@ -186,23 +102,17 @@ def _use_db(
     conn: Any | None = None,
     conn_factory: Callable[[], Any] | None = None,
 ) -> Iterator[Any]:
-    """Yield a DB connection; commit and close only when owned by this helper."""
-    if conn is not None:
-        _ensure_frontier_schema_once(conn)
-        yield conn
-        return
-
-    if conn_factory is not None:
-        with _open_from_factory(conn_factory) as managed_conn:
-            _ensure_frontier_schema_once(managed_conn)
-            yield managed_conn
-        return
-
-    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else _db_module.connect_db
-    with connector(dsn) as managed_conn:
-        _ensure_frontier_schema_once(managed_conn)
+    """Yield a DB connection via shared db.use_db while honoring frontier.connect_db patches."""
+    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else None
+    with _db_module.use_db(
+        dsn=dsn,
+        conn=conn,
+        conn_factory=conn_factory,
+        ensure_schema=True,
+        commit=True,
+        connect_fn=connector,
+    ) as managed_conn:
         yield managed_conn
-        managed_conn.commit()
 
 
 def _dedupe_doc_ids(doc_ids: Sequence[str]) -> list[str]:
@@ -298,7 +208,7 @@ def _prepare_seed(
         return None
     if detect_doc_type(canon) is None:
         return None
-    if _check_crawler_trap(canon):
+    if is_crawler_trap(canon):
         return None
 
     subdomain = extract_subdomain(canon)

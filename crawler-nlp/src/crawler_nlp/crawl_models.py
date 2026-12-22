@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+import inspect
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, TypeAlias
@@ -10,6 +11,40 @@ CrawlEventType: TypeAlias = Literal["not_modified", "gone", "transient_failure"]
 VALID_CRAWL_EVENT_TYPES: frozenset[str] = frozenset(
     {"not_modified", "gone", "transient_failure"}
 )
+
+
+def call_with_supported_kwargs(
+    fn: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Call `fn` forwarding only keyword arguments accepted by its signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    params = sig.parameters
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return fn(*args, **kwargs)
+    supported = {key: value for key, value in kwargs.items() if key in params}
+    return fn(*args, **supported)
+
+
+def increment_doc_type(counts: dict[str, int], doc_type: str) -> None:
+    """Increment document type counter dictionary in place."""
+    counts[doc_type] = counts.get(doc_type, 0) + 1
+
+
+def extract_known_doc_ids(known_urls: Mapping[str, Any]) -> set[str]:
+    """Collect normalized doc_id values from a known_urls mapping."""
+    doc_ids: set[str] = set()
+    for state in known_urls.values():
+        raw_id = state.get("doc_id") if isinstance(state, Mapping) else getattr(state, "doc_id", None)
+        if raw_id:
+            cleaned = str(raw_id).strip()
+            if cleaned:
+                doc_ids.add(cleaned)
+    return doc_ids
 
 
 def _format_dt(dt: datetime | None) -> str | None:

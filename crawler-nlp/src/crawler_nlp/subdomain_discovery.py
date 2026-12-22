@@ -7,11 +7,9 @@ import ipaddress
 import logging
 import re
 import socket
-import ssl
 import sys
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -20,7 +18,11 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 import crawler_nlp.db as _db_module
-from crawler_nlp.url_utils import extract_subdomain, is_allowed_hust_url
+from crawler_nlp.url_utils import (
+    extract_subdomain,
+    is_allowed_hust_url,
+    is_ssl_certificate_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -32,20 +34,6 @@ DEFAULT_USER_AGENT = "HustSearchSubdomainProbe/1.0 (+https://hust.edu.vn)"
 MAX_PROBE_REDIRECTS = 10
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_SSL_ERROR_MARKERS: tuple[str, ...] = (
-    "certificate_verify_failed",
-    "certificate verify failed",
-    "unable to get local issuer certificate",
-    "self-signed certificate",
-    "self signed certificate",
-    "certificate has expired",
-    "unable to verify the first certificate",
-    "[ssl:",
-    "ssl: ",
-    "sslerror",
-    "tls handshake",
-    "tlsv1",
-)
 
 HUST_KNOWN_SUBDOMAINS: tuple[str, ...] = (
     "hust.edu.vn",
@@ -111,26 +99,6 @@ HUST_KNOWN_SUBDOMAINS: tuple[str, ...] = (
     "congdoan.hust.edu.vn",
     "ict.hust.edu.vn",
 )
-
-_DISCOVERED_SUBDOMAINS_DDL: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS discovered_subdomains (
-        subdomain VARCHAR(255) PRIMARY KEY,
-        base_url TEXT NOT NULL,
-        discovery_source VARCHAR(64) NOT NULL,
-        is_alive BOOLEAN NOT NULL DEFAULT TRUE,
-        http_status INT,
-        requires_insecure_ssl BOOLEAN NOT NULL DEFAULT FALSE,
-        is_spa BOOLEAN NOT NULL DEFAULT FALSE,
-        has_sitemap BOOLEAN NOT NULL DEFAULT FALSE,
-        last_probed_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_discovered_subdomains_alive ON discovered_subdomains (is_alive)",
-)
-
 
 @dataclass(frozen=True, slots=True)
 class DiscoveredSubdomain:
@@ -277,23 +245,6 @@ async def fetch_crtsh_subdomains_async(
             await _close_async_client(http_client)
 
 
-@contextmanager
-def _open_db(
-    *,
-    dsn: str | None = None,
-    conn: Any | None = None,
-    commit: bool = False,
-) -> Any:
-    if conn is not None:
-        yield conn
-        return
-    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else _db_module.connect_db
-    with connector(dsn) as managed_conn:
-        yield managed_conn
-        if commit:
-            managed_conn.commit()
-
-
 def _is_missing_table_error(exc: BaseException) -> bool:
     if type(exc).__name__ == "UndefinedTable":
         return True
@@ -348,7 +299,14 @@ def load_db_subdomains(
 ) -> set[str]:
     """Load distinct HUST subdomains from crawled_documents, document_links, and discovered_subdomains."""
     subdomains: set[str] = set()
-    with _open_db(dsn=dsn, conn=conn, commit=False) as active_conn:
+    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else None
+    with _db_module.use_db(
+        dsn=dsn,
+        conn=conn,
+        ensure_schema=False,
+        commit=False,
+        connect_fn=connector,
+    ) as active_conn:
         for raw_sub in _safe_fetch_single_column(
             active_conn,
             "SELECT DISTINCT subdomain FROM crawled_documents WHERE subdomain IS NOT NULL AND subdomain <> ''",
@@ -375,26 +333,6 @@ def load_db_subdomains(
                 subdomains.add(host)
 
     return subdomains
-
-
-def _is_ssl_error(exc: BaseException) -> bool:
-    visited: set[int] = set()
-    stack: list[BaseException] = [exc]
-    while stack:
-        current = stack.pop()
-        if id(current) in visited:
-            continue
-        visited.add(id(current))
-        if isinstance(current, ssl.SSLError):
-            return True
-        msg = str(current).lower()
-        if any(marker in msg for marker in _SSL_ERROR_MARKERS):
-            return True
-        if current.__cause__ is not None:
-            stack.append(current.__cause__)
-        if current.__context__ is not None:
-            stack.append(current.__context__)
-    return False
 
 
 def _build_http_client(
@@ -549,7 +487,7 @@ async def _fetch_following_hust_redirects(
             try:
                 response = await _client_get(secure_client, current_url)
             except Exception as exc:
-                if not _is_ssl_error(exc):
+                if not is_ssl_certificate_error(exc):
                     raise
                 requires_insecure_ssl = True
                 insecure_client = await pool.get_client(verify=False)
@@ -759,27 +697,13 @@ async def probe_subdomains(
 
 def _ensure_discovered_subdomains_table(conn: Any) -> bool:
     """Create discovered_subdomains if absent; return False if mock/DB cannot execute DDL."""
-    ensure_frontier = getattr(_db_module, "ensure_frontier_schema", None)
     use_pg_tx = hasattr(conn, "pgconn") and hasattr(conn, "transaction")
-
     try:
-        if callable(ensure_frontier):
-            if use_pg_tx:
-                with conn.transaction():
-                    ensure_frontier(conn)
-            else:
-                ensure_frontier(conn)
-            return True
-
         if use_pg_tx:
             with conn.transaction():
-                with conn.cursor() as cur:
-                    for stmt in _DISCOVERED_SUBDOMAINS_DDL:
-                        cur.execute(stmt)
+                _db_module.ensure_frontier_schema(conn)
         else:
-            with conn.cursor() as cur:
-                for stmt in _DISCOVERED_SUBDOMAINS_DDL:
-                    cur.execute(stmt)
+            _db_module.ensure_frontier_schema(conn)
         return True
     except Exception as exc:
         if _is_missing_table_error(exc):
@@ -841,7 +765,14 @@ def save_discovered_subdomains(
         for host, item in deduped.items()
     ]
 
-    with _open_db(dsn=dsn, conn=conn, commit=True) as active_conn:
+    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else None
+    with _db_module.use_db(
+        dsn=dsn,
+        conn=conn,
+        ensure_schema=False,
+        commit=True,
+        connect_fn=connector,
+    ) as active_conn:
         _ensure_discovered_subdomains_table(active_conn)
         use_pg_tx = hasattr(active_conn, "pgconn") and hasattr(active_conn, "transaction")
         try:

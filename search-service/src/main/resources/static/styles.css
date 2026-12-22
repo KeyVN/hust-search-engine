@@ -19,12 +19,8 @@
   --mark-bg: #FEF08A;
   --mark-text: #713F12;
 
-  --ok-bg: #DCFCE7;
-  --ok-text: #166534;
   --warn-bg: #FEF3C7;
   --warn-text: #92400E;
-  --err-bg: #FEE2E2;
-  --err-text: #991B1B;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -330,15 +326,12 @@ code {
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-  background: var(--bg-subtle);
-  color: var(--text-muted);
-  border: 1px solid var(--border-color);
 }
 
 .suggest-badge.synonym {
   background: var(--hust-red-soft);
   color: var(--hust-red);
-  border-color: var(--hust-red-border);
+  border: 1px solid var(--hust-red-border);
 }
 
 /* Buttons */

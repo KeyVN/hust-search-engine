@@ -62,45 +62,23 @@ class _BorrowedConnectionProxy:
 
 
 @contextmanager
-def _open_from_factory(conn_factory: Callable[[], Any]) -> Iterator[Any]:
-    """Open a connection via a user-supplied factory and commit on clean exit."""
-    resource = conn_factory()
-    if hasattr(resource, "__enter__") and hasattr(resource, "__exit__"):
-        with resource as managed_conn:
-            yield managed_conn
-            managed_conn.commit()
-        return
-
-    yield resource
-    commit_fn = getattr(resource, "commit", None)
-    if callable(commit_fn):
-        commit_fn()
-
-
-@contextmanager
 def _use_db(
     *,
     dsn: str | None = None,
     conn: Any | None = None,
     conn_factory: Callable[[], Any] | None = None,
 ) -> Iterator[Any]:
-    """Yield a DB connection; commit and close only when this helper opened it."""
-    if conn is not None:
-        _db_module.ensure_schema_once(conn)
-        yield conn
-        return
-
-    if conn_factory is not None:
-        with _open_from_factory(conn_factory) as managed_conn:
-            _db_module.ensure_schema_once(managed_conn)
-            yield managed_conn
-        return
-
-    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else _db_module.connect_db
-    with connector(dsn) as managed_conn:
-        _db_module.ensure_schema_once(managed_conn)
+    """Yield a DB connection via shared db.use_db while honoring crawl_sync.connect_db patches."""
+    connector = connect_db if connect_db is not _ORIG_CONNECT_DB else None
+    with _db_module.use_db(
+        dsn=dsn,
+        conn=conn,
+        conn_factory=conn_factory,
+        ensure_schema=True,
+        commit=True,
+        connect_fn=connector,
+    ) as managed_conn:
         yield managed_conn
-        managed_conn.commit()
 
 
 @contextmanager
@@ -122,7 +100,7 @@ def _bridge_ingest_db(
     elif conn_factory is not None:
         @contextmanager
         def _factory_connect(_dsn: str | None = None) -> Iterator[Any]:
-            with _open_from_factory(conn_factory) as managed_conn:
+            with _db_module.open_from_factory(conn_factory) as managed_conn:
                 yield managed_conn
 
         override = _factory_connect

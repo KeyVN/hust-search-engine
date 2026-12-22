@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -60,18 +59,15 @@ from crawler_nlp.link_processing import (
 from crawler_nlp.url_utils import (
     DOCUMENT_EXTENSIONS,
     canonicalize_url,
+    compute_content_hash,
     compute_doc_id,
     detect_doc_type,
     extract_filename,
     extract_subdomain,
     is_allowed_hust_url,
+    is_crawler_trap,
+    is_ssl_certificate_error,
 )
-
-try:
-    from crawler_nlp.url_utils import is_crawler_trap
-except ImportError:  # pragma: no cover - fallback until url_utils.is_crawler_trap lands
-    def is_crawler_trap(url: str) -> bool:
-        return False
 
 logger = logging.getLogger(__name__)
 
@@ -187,11 +183,6 @@ def _matches_domain_pattern(host: str, patterns: Iterable[str]) -> bool:
         elif host == pattern:
             return True
     return False
-
-
-def compute_content_hash(title_raw: str, content_raw: str) -> str:
-    """Compute SHA-256 content_hash matching crawler_nlp.ingest_json."""
-    return hashlib.sha256(f"{title_raw}\n{content_raw}".encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,54 +703,6 @@ def _normalize_known_urls(
     return normalized
 
 
-def _is_ssl_verification_failure(failure: Failure) -> bool:
-    """Return True if a Twisted Failure (including ResponseFailed.reasons) is a cert verification error."""
-    markers = (
-        "certificate_verify_failed",
-        "certificate verify failed",
-        "unable to get local issuer certificate",
-        "self-signed certificate",
-        "self signed certificate",
-        "unable to verify the first certificate",
-        "err_cert_authority_invalid",
-        "err_cert_invalid",
-        "err_cert_common_name_invalid",
-        "err_cert_date_invalid",
-    )
-    queue: list[Any] = [failure]
-    seen: set[int] = set()
-    while queue:
-        current = queue.pop(0)
-        if current is None:
-            continue
-        obj_id = id(current)
-        if obj_id in seen:
-            continue
-        seen.add(obj_id)
-
-        if isinstance(current, Failure):
-            queue.append(current.value)
-            continue
-
-        if isinstance(current, (SSL.Error, ssl.SSLCertVerificationError)):
-            return True
-
-        msg = f"{type(current).__name__}: {current}".lower()
-        if any(marker in msg for marker in markers):
-            return True
-
-        reasons = getattr(current, "reasons", None)
-        if isinstance(reasons, Iterable) and not isinstance(reasons, (str, bytes)):
-            queue.extend(reasons)
-        cause = getattr(current, "__cause__", None)
-        if cause is not None:
-            queue.append(cause)
-        context = getattr(current, "__context__", None)
-        if context is not None:
-            queue.append(context)
-    return False
-
-
 class HustSpider(scrapy.Spider):
     """Scrapy 2.13+ async spider with selective Playwright rendering and attachment prioritization."""
 
@@ -1252,7 +1195,7 @@ class HustSpider(scrapy.Spider):
             self.allow_insecure_ssl_fallback_hust
             and not request.meta.get("ssl_fallback_retried")
             and is_allowed_hust_url(request.url)
-            and _is_ssl_verification_failure(failure)
+            and is_ssl_certificate_error(failure)
         ):
             host = extract_subdomain(request.url)
             if host:
@@ -1486,29 +1429,6 @@ def _execute_spider_in_process(
         collected.extend(spider.collected_items)
         items_count = len(collected)
     return collected, pages_crawled, items_count
-
-
-def _run_spider_in_process(
-    settings: CrawlerSettings,
-    *,
-    seeds: Sequence[str] | None = None,
-    known_urls: Mapping[str, KnownUrlState | Mapping[str, Any]] | None = None,
-    allow_hosts: Sequence[str] | None = None,
-    enable_playwright: bool = True,
-    jsonl_output_path: Path | None = None,
-    attachment_spool_dir: Path | None = None,
-) -> tuple[list[CrawlItem], int]:
-    """Run Scrapy CrawlerProcess once inside the current process (single-reactor safe)."""
-    collected, pages_crawled, _ = _execute_spider_in_process(
-        settings,
-        seeds=seeds,
-        known_urls=known_urls,
-        allow_hosts=allow_hosts,
-        enable_playwright=enable_playwright,
-        jsonl_output_path=jsonl_output_path,
-        attachment_spool_dir=attachment_spool_dir,
-    )
-    return collected, pages_crawled
 
 
 def run_spider_stream(
