@@ -493,6 +493,8 @@ def _is_trap_path_and_query(path: str, query: str) -> bool:
         return True
 
     segments = [unquote(seg).strip().lower() for seg in path.split("/") if seg.strip()]
+    if segments and segments[-1] in {"undefined", "release-notes.txt"}:
+        return True
     if len(segments) > _TRAP_MAX_PATH_DEPTH:
         return True
     if _has_repeating_segments(segments):

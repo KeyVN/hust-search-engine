@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html as html_lib
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import unicodedata
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Self, cast
 from urllib.parse import urljoin, urlsplit
@@ -80,8 +81,69 @@ _PEM_CERT_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _STRIP_TAGS: tuple[str, ...] = ("script", "style", "noscript", "template")
+_CONTENT_STRIP_TAGS: tuple[str, ...] = ("header", "nav", "footer", "aside", "form")
 _BOILERPLATE_CONTAINER_TAGS: frozenset[str] = frozenset({"nav", "header", "footer", "aside"})
 _BOILERPLATE_ARIA_ROLES: frozenset[str] = frozenset({"navigation", "banner", "contentinfo"})
+_CONTENT_BOILERPLATE_ROLES: frozenset[str] = frozenset(
+    {"navigation", "banner", "contentinfo", "search", "menu", "menubar", "complementary"}
+)
+_BOILERPLATE_ATTR_RE = re.compile(
+    r"(?:^|[\s_-])(?:menu|navbar|nav-bar|navigation|breadcrumb|breadcrumbs|sidebar|side-bar|"
+    r"searchform|search-form|searchbox|search-box|site-search|login|signin|sign-in|"
+    r"skip-link|skip-to-content|skiplink|topbar|top-bar|site-header|site-footer|"
+    r"page-header|page-footer|main-header|main-footer|main-nav|main-menu|footer|header)(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+_MAIN_CONTENT_SELECTORS: tuple[str, ...] = (
+    "main",
+    "article",
+    "[role='main']",
+    "#news-bodyhtml",
+    ".bodytext",
+    ".entry-content",
+    ".post-content",
+    ".page-content",
+    ".content-detail",
+    ".detail-content",
+    ".article-content",
+    ".news-content",
+)
+_LEADING_BOILERPLATE_RE = re.compile(
+    r"^(?:skip\s+to\s+content|toggle\s+navigation|nhập\s+từ\s+khóa\s+tìm\s+kiếm|đăng\s+nhập)[\s|»\-–—:•]*",
+    re.IGNORECASE,
+)
+_MIN_EXTRACTED_CONTENT_CHARS = 60
+_SOFT_404_TITLE_RE = re.compile(
+    r"(?:page\s+not\s+found|error\s+code\s*:\s*404|404\s+not\s+found|không\s+tìm\s+thấy\s+trang)",
+    re.IGNORECASE,
+)
+_SOFT_404_CONTENT_RE = re.compile(
+    r"(?:page\s+not\s+found|error\s+code\s*:\s*404|404\s+not\s+found|không\s+tìm\s+thấy\s+trang)",
+    re.IGNORECASE,
+)
+_SOFT_404_MAX_CONTENT_CHARS = 500
+_VN_TZ = timezone(timedelta(hours=7))
+_PUBLISHED_YEAR_MIN = 2000
+_PUBLISHED_YEAR_MAX = 2030
+_DMY_DATE_RE = re.compile(
+    r"(?:(?P<h1_pre>\d{1,2}):(?P<m1_pre>\d{2})(?::(?P<s1_pre>\d{2}))?\s+)?"
+    r"(?<!\d)(?P<day>\d{1,2})[/\-](?P<month>\d{1,2})[/\-](?P<year>20\d{2})(?!\d)"
+    r"(?:[,\sT]+(?P<h2_post>\d{1,2}):(?P<m2_post>\d{2})(?::(?P<s2_post>\d{2}))?)?"
+)
+_PUBLISHED_DOM_SELECTORS: tuple[str, ...] = (
+    ".time",
+    ".date",
+    ".post-date",
+    ".entry-date",
+    ".published",
+    ".news-date",
+    ".post-meta",
+    ".article-date",
+    ".created-date",
+    ".meta-date",
+    "[itemprop='datePublished']",
+    "[itemprop='dateModified']",
+)
 _TIGHT_CONTEXT_TAGS: frozenset[str] = frozenset(
     {"p", "li", "td", "th", "dd", "dt", "blockquote", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6"}
 )
@@ -103,10 +165,12 @@ _SAPO_DOM_SELECTORS: tuple[str, ...] = (
 )
 _PUBLISHED_META_SELECTORS: tuple[tuple[str, str], ...] = (
     ("property", "article:published_time"),
+    ("property", "og:updated_time"),
     ("name", "pubdate"),
     ("name", "publishdate"),
     ("name", "date"),
     ("itemprop", "datePublished"),
+    ("itemprop", "dateModified"),
 )
 
 
@@ -147,7 +211,113 @@ def _parse_iso_datetime(raw: str | None) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    if not (_PUBLISHED_YEAR_MIN <= dt.year <= _PUBLISHED_YEAR_MAX):
+        return None
+    return dt
+
+
+def _parse_published_datetime(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    iso_dt = _parse_iso_datetime(raw)
+    if iso_dt is not None:
+        return iso_dt
+    match = _DMY_DATE_RE.search(raw)
+    if match is None:
+        return None
+    day = int(match.group("day"))
+    month = int(match.group("month"))
+    year = int(match.group("year"))
+    if not (_PUBLISHED_YEAR_MIN <= year <= _PUBLISHED_YEAR_MAX):
+        return None
+    hour_str = match.group("h2_post") or match.group("h1_pre")
+    min_str = match.group("m2_post") or match.group("m1_pre")
+    sec_str = match.group("s2_post") or match.group("s1_pre")
+    hour = int(hour_str) if hour_str is not None else 0
+    minute = int(min_str) if min_str is not None else 0
+    second = int(sec_str) if sec_str is not None else 0
+    try:
+        dt = datetime(year, month, day, hour, minute, second, tzinfo=_VN_TZ)
+    except ValueError:
+        return None
     return dt.astimezone(timezone.utc)
+
+
+def _extract_json_ld_published_at(soup: BeautifulSoup) -> datetime | None:
+    def _walk(obj: Any, key: str) -> datetime | None:
+        if isinstance(obj, Mapping):
+            val = obj.get(key)
+            if isinstance(val, str):
+                parsed = _parse_published_datetime(val)
+                if parsed is not None:
+                    return parsed
+            for child in obj.values():
+                parsed = _walk(child, key)
+                if parsed is not None:
+                    return parsed
+        elif isinstance(obj, list):
+            for item in obj:
+                parsed = _walk(item, key)
+                if parsed is not None:
+                    return parsed
+        return None
+
+    scripts = soup.find_all("script", attrs={"type": re.compile(r"application/ld\+json", re.IGNORECASE)})
+    parsed_docs: list[Any] = []
+    for script in scripts:
+        raw_text = script.string or script.get_text()
+        if not raw_text or not raw_text.strip():
+            continue
+        try:
+            parsed_docs.append(json.loads(raw_text))
+        except (ValueError, TypeError):
+            continue
+
+    for key in ("datePublished", "dateModified"):
+        for doc in parsed_docs:
+            dt = _walk(doc, key)
+            if dt is not None:
+                return dt
+    return None
+
+
+def _resolve_origin_url(response: Response) -> str:
+    req = getattr(response, "request", None)
+    if req is not None:
+        meta_origin = req.meta.get("origin_url")
+        if meta_origin and str(meta_origin).strip():
+            return str(meta_origin).strip()
+        redirect_urls = req.meta.get("redirect_urls")
+        if redirect_urls and isinstance(redirect_urls, (list, tuple)) and redirect_urls[0]:
+            return str(redirect_urls[0]).strip()
+    return str(response.url).strip()
+
+
+def _resolve_request_origin_url(request: Request, fallback_url: str) -> str:
+    meta_origin = request.meta.get("origin_url")
+    if meta_origin and str(meta_origin).strip():
+        return str(meta_origin).strip()
+    redirect_urls = request.meta.get("redirect_urls")
+    if redirect_urls and isinstance(redirect_urls, (list, tuple)) and redirect_urls[0]:
+        return str(redirect_urls[0]).strip()
+    return fallback_url
+
+
+def _is_undefined_url(url: str) -> bool:
+    try:
+        path = urlsplit(url).path.rstrip("/").lower()
+    except ValueError:
+        return False
+    return path.endswith("/undefined")
+
+
+def _is_soft_404(title_raw: str, content_raw: str) -> bool:
+    if title_raw and _SOFT_404_TITLE_RE.search(title_raw):
+        return True
+    if content_raw and len(content_raw) < _SOFT_404_MAX_CONTENT_CHARS and _SOFT_404_CONTENT_RE.search(content_raw):
+        return True
+    return False
 
 
 def _load_trust_root_from_pem(bundle_path: str) -> Any:
@@ -201,6 +371,7 @@ class SpooledAttachment:
     http_status: int = 200
     crawled_at: datetime | None = None
     extended_text: str = ""
+    origin_url: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.spool_path, Path):
@@ -225,6 +396,7 @@ class SpooledAttachment:
             http_status=self.http_status,
             crawled_at=self.crawled_at,
             extended_text=self.extended_text,
+            origin_url=self.origin_url,
         )
 
 
@@ -277,6 +449,7 @@ def _spool_attachment_to_disk(
         http_status=item.http_status,
         crawled_at=item.crawled_at,
         extended_text=item.extended_text,
+        origin_url=item.origin_url,
     )
 
 
@@ -302,6 +475,7 @@ def _serialize_spooled_record(item: Any, spool_dir: Path) -> dict[str, Any]:
         "http_status": spooled.http_status,
         "crawled_at": _format_utc_iso(spooled.crawled_at),
         "extended_text": spooled.extended_text,
+        "origin_url": spooled.origin_url,
     }
 
 
@@ -335,6 +509,7 @@ def iter_spooled_items(
                     http_status=int(data["http_status"]),
                     crawled_at=_parse_iso_datetime(data.get("crawled_at")),
                     extended_text=str(data.get("extended_text") or ""),
+                    origin_url=data.get("origin_url"),
                 )
                 yield spooled.to_payload() if load_attachment_bytes else spooled
             elif kind == "attachment":
@@ -442,6 +617,59 @@ def _extract_sapo_from_soup(soup: BeautifulSoup) -> str:
     return ""
 
 
+def _is_content_boilerplate_node(tag: Tag) -> bool:
+    if not isinstance(tag, Tag) or tag.attrs is None:
+        return False
+    tag_name = (tag.name or "").lower()
+    if tag_name in {"html", "body", "main", "article"}:
+        return False
+    if tag_name in _CONTENT_STRIP_TAGS:
+        return True
+    raw_role = tag.get("role")
+    if raw_role:
+        roles = {part.strip().lower() for part in str(raw_role).split() if part.strip()}
+        if roles & _CONTENT_BOILERPLATE_ROLES:
+            return True
+    class_attr = tag.get("class")
+    class_str = " ".join(str(c) for c in class_attr) if isinstance(class_attr, list) else str(class_attr or "")
+    id_str = str(tag.get("id") or "")
+    combined = f"{class_str} {id_str}".strip()
+    if not combined or not _BOILERPLATE_ATTR_RE.search(combined):
+        return False
+    # Never delete a wrapper that contains the main article/content block.
+    for selector in _MAIN_CONTENT_SELECTORS:
+        try:
+            if tag.select_one(selector) is not None:
+                return False
+        except Exception:
+            continue
+    return True
+
+
+def _strip_leading_boilerplate(text: str) -> str:
+    cleaned = text.strip()
+    while True:
+        updated = _LEADING_BOILERPLATE_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned:
+            return cleaned
+        cleaned = updated
+
+
+def _extract_main_text(soup: BeautifulSoup) -> str:
+    best_main = ""
+    for selector in _MAIN_CONTENT_SELECTORS:
+        for node in soup.select(selector):
+            if not isinstance(node, Tag) or node.decomposed or node.attrs is None:
+                continue
+            candidate = " ".join(node.get_text(" ", strip=True).split())
+            if len(candidate) >= _MIN_EXTRACTED_CONTENT_CHARS and len(candidate) > len(best_main):
+                best_main = candidate
+    if best_main:
+        return best_main
+    root = soup.body if soup.body is not None else soup
+    return " ".join(root.get_text(" ", strip=True).split())
+
+
 def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
     """Extract clean title, sapo, visible text, publish date, and resolved links from HTML."""
     try:
@@ -449,17 +677,24 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
     except Exception:
         soup = BeautifulSoup(html, "html.parser")
 
-    published_at: datetime | None = None
-    for attr_name, attr_val in _PUBLISHED_META_SELECTORS:
-        meta_tag = soup.find("meta", attrs={attr_name: attr_val})
-        if meta_tag and meta_tag.get("content"):
-            published_at = _parse_iso_datetime(str(meta_tag["content"]))
+    published_at: datetime | None = _extract_json_ld_published_at(soup)
+    if published_at is None:
+        for attr_name, attr_val in _PUBLISHED_META_SELECTORS:
+            meta_tag = soup.find("meta", attrs={attr_name: re.compile(f"^{re.escape(attr_val)}$", re.IGNORECASE)})
+            if meta_tag and meta_tag.get("content"):
+                published_at = _parse_published_datetime(str(meta_tag["content"]))
+                if published_at is not None:
+                    break
+    if published_at is None:
+        for time_tag in soup.find_all("time"):
+            dt_attr = time_tag.get("datetime")
+            if dt_attr:
+                published_at = _parse_published_datetime(str(dt_attr))
+                if published_at is not None:
+                    break
+            published_at = _parse_published_datetime(time_tag.get_text(" ", strip=True))
             if published_at is not None:
                 break
-    if published_at is None:
-        time_tag = soup.find("time", attrs={"datetime": True})
-        if time_tag:
-            published_at = _parse_iso_datetime(str(time_tag["datetime"]))
 
     title_raw = ""
     if soup.title and soup.title.string:
@@ -474,14 +709,22 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
         h1 = soup.find("h1")
         if h1:
             title_raw = " ".join(h1.get_text(" ", strip=True).split())
-    title_raw = unicodedata.normalize("NFC", title_raw)
+    title_raw = unicodedata.normalize("NFC", " ".join(html_lib.unescape(title_raw).split()))
 
     for tag in soup(_STRIP_TAGS):
         tag.decompose()
     for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
         comment.extract()
 
-    sapo = _extract_sapo_from_soup(soup)
+    if published_at is None:
+        for selector in _PUBLISHED_DOM_SELECTORS:
+            for node in soup.select(selector):
+                if isinstance(node, Tag) and not _is_inside_boilerplate_container(node):
+                    published_at = _parse_published_datetime(node.get_text(" ", strip=True))
+                    if published_at is not None:
+                        break
+            if published_at is not None:
+                break
 
     canon_base_url = ""
     try:
@@ -528,9 +771,21 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
             )
         )
 
-    root = soup.body if soup.body is not None else soup
-    content_raw = " ".join(root.get_text(" ", strip=True).split())
-    content_raw = unicodedata.normalize("NFC", content_raw)
+    # Strip boilerplate containers/sections before extracting sapo and main body content.
+    nodes_to_decompose = [
+        node for node in list(soup.find_all(True)) if _is_content_boilerplate_node(node)
+    ]
+    for node in nodes_to_decompose:
+        if not node.decomposed and node.parent is not None:
+            node.decompose()
+
+    sapo = _extract_sapo_from_soup(soup)
+    sapo = unicodedata.normalize("NFC", " ".join(html_lib.unescape(sapo).split())) if sapo else ""
+
+    raw_text = _extract_main_text(soup)
+    raw_text = html_lib.unescape(raw_text)
+    raw_text = _strip_leading_boilerplate(" ".join(raw_text.split()))
+    content_raw = unicodedata.normalize("NFC", raw_text)
 
     return ExtractedHtml(
         title_raw=title_raw,
@@ -1015,6 +1270,7 @@ class HustSpider(scrapy.Spider):
             return
 
         canonical_url = canonicalize_url(response.url)
+        origin_url = _resolve_origin_url(response)
         doc_id = compute_doc_id(canonical_url)
         subdomain = extract_subdomain(canonical_url)
 
@@ -1039,6 +1295,7 @@ class HustSpider(scrapy.Spider):
                     etag=etag or (known.etag if known else None),
                     last_modified=last_modified or (known.last_modified if known else None),
                     event_type="not_modified",
+                    origin_url=origin_url,
                 )
             )
             return
@@ -1052,6 +1309,7 @@ class HustSpider(scrapy.Spider):
                     etag=etag,
                     last_modified=last_modified,
                     event_type="gone",
+                    origin_url=origin_url,
                 )
             )
             return
@@ -1065,12 +1323,13 @@ class HustSpider(scrapy.Spider):
                     etag=etag,
                     last_modified=last_modified,
                     event_type="transient_failure",
+                    origin_url=origin_url,
                 )
             )
             return
 
-        if response.status < 200 or response.status >= 400:
-            logger.info("Ignoring HTTP %s for %s", response.status, canonical_url)
+        if response.status < 200 or response.status >= 300:
+            logger.info("Ignoring non-2xx HTTP %s for %s", response.status, canonical_url)
             return
 
         content_type = _decode_header(response.headers, "Content-Type")
@@ -1115,6 +1374,22 @@ class HustSpider(scrapy.Spider):
                     http_status=response.status,
                     crawled_at=crawled_at,
                     extended_text=extended_text,
+                    origin_url=origin_url,
+                )
+            )
+            return
+
+        if _is_undefined_url(canonical_url) or _is_undefined_url(origin_url):
+            logger.info("Dropping /undefined URL: %s", canonical_url)
+            yield self._emit(
+                CrawlStatusEvent(
+                    doc_id=doc_id,
+                    canonical_url=canonical_url,
+                    http_status=response.status,
+                    etag=etag,
+                    last_modified=last_modified,
+                    event_type="gone",
+                    origin_url=origin_url,
                 )
             )
             return
@@ -1149,15 +1424,17 @@ class HustSpider(scrapy.Spider):
             crawled_at=crawled_at,
             sapo=extracted.sapo,
             outlinks=outlinks,
+            origin_url=origin_url,
         )
 
+        is_spa_domain = subdomain in self.spa_domains
         is_thin_static = len(extracted.content_raw.strip()) < PLAYWRIGHT_FALLBACK_MIN_CHARS
         already_rendered = bool(
             response.meta.get("playwright")
             or response.meta.get("playwright_retried")
             or response.meta.get("playwright_fallback_to_http")
         )
-        if self.enable_playwright and is_thin_static and not already_rendered:
+        if self.enable_playwright and is_spa_domain and is_thin_static and not already_rendered:
             retry_priority = response.request.priority if response.request else HTML_PRIORITY
             retry_req = self._build_request(
                 canonical_url,
@@ -1169,11 +1446,46 @@ class HustSpider(scrapy.Spider):
                     "playwright_retried": True,
                     "static_fallback_payload": payload,
                     "static_fallback_links": extracted.links,
+                    "origin_url": origin_url,
                 },
             )
             if retry_req is not None:
                 yield retry_req
                 return
+
+        if _is_soft_404(extracted.title_raw, extracted.content_raw):
+            logger.info("Dropping soft-404 page: %s (title=%r)", canonical_url, extracted.title_raw)
+            yield self._emit(
+                CrawlStatusEvent(
+                    doc_id=doc_id,
+                    canonical_url=canonical_url,
+                    http_status=response.status,
+                    etag=etag,
+                    last_modified=last_modified,
+                    event_type="gone",
+                    origin_url=origin_url,
+                )
+            )
+            return
+
+        if len(extracted.content_raw.strip()) < _MIN_EXTRACTED_CONTENT_CHARS:
+            logger.info(
+                "Dropping thin/empty HTML page (%d chars): %s",
+                len(extracted.content_raw.strip()),
+                canonical_url,
+            )
+            yield self._emit(
+                CrawlStatusEvent(
+                    doc_id=doc_id,
+                    canonical_url=canonical_url,
+                    http_status=response.status,
+                    etag=etag,
+                    last_modified=last_modified,
+                    event_type="gone",
+                    origin_url=origin_url,
+                )
+            )
+            return
 
         yield self._emit(payload)
         for child_req in self._yield_child_links(extracted.links):
@@ -1260,6 +1572,7 @@ class HustSpider(scrapy.Spider):
 
         self.pages_crawled += 1
         canonical_url = canonicalize_url(request.url)
+        origin_url = _resolve_request_origin_url(request, canonical_url)
         doc_id = compute_doc_id(canonical_url)
         yield self._emit(
             CrawlStatusEvent(
@@ -1269,6 +1582,7 @@ class HustSpider(scrapy.Spider):
                 etag=None,
                 last_modified=None,
                 event_type="transient_failure",
+                origin_url=origin_url,
             )
         )
 
@@ -1354,7 +1668,12 @@ def build_scrapy_settings(
             "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
         }
         scrapy_settings["PLAYWRIGHT_BROWSER_TYPE"] = "chromium"
-        scrapy_settings["PLAYWRIGHT_LAUNCH_OPTIONS"] = {"headless": True}
+        scrapy_settings["PLAYWRIGHT_MAX_CONTEXTS"] = 1
+        scrapy_settings["PLAYWRIGHT_MAX_PAGES_PER_CONTEXT"] = 2
+        scrapy_settings["PLAYWRIGHT_LAUNCH_OPTIONS"] = {
+            "headless": True,
+            "args": ["--disable-dev-shm-usage", "--no-sandbox"],
+        }
         scrapy_settings["PLAYWRIGHT_DEFAULT_NAVIGATION_TIMEOUT"] = 30000
         scrapy_settings["PLAYWRIGHT_ABORT_REQUEST"] = (
             "crawler_nlp.spider.should_abort_playwright_request"

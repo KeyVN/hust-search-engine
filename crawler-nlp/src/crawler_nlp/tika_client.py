@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import posixpath
+import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -84,17 +85,124 @@ def _build_content_disposition(filename: str) -> str | None:
         return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_utf8}'
 
 
+_TITLE_METADATA_KEYS: tuple[str, ...] = (
+    "dc:title",
+    "title",
+    "pdf:docinfo:title",
+)
+
+_GENERIC_ANCHOR_EXACT: frozenset[str] = frozenset(
+    {
+        "tại đây",
+        "xem tại đây",
+        "xem chi tiết",
+        "chi tiết",
+        "download",
+        "tải về",
+        "tải xuống",
+        "link",
+        "click here",
+        "here",
+        "xem thêm",
+        "file đính kèm",
+    }
+)
+_GENERIC_ANCHOR_SUFFIX_RE = re.compile(
+    r"(?:xem\s+tại\s+đây|tại\s+đây)[\s.!?:;…]*$",
+    re.IGNORECASE,
+)
+_ADMIN_HEADER_EXACT: frozenset[str] = frozenset(
+    {
+        "bộ giáo dục và đào tạo",
+        "cộng hòa xã hội chủ nghĩa việt nam",
+        "cộng hoà xã hội chủ nghĩa việt nam",
+        "độc lập tự do hạnh phúc",
+        "đại học bách khoa hà nội",
+        "trường đại học bách khoa hà nội",
+    }
+)
+_ADMIN_HEADER_PREFIX_RE = re.compile(
+    r"^(?:số\s*[:/]|hà\s+nội\s*,?\s*ngày|ha\s+noi\s*,?\s*ngay|ngày\s+\d+\s+tháng\s+\d+\s+năm\s+\d+)",
+    re.IGNORECASE,
+)
+_GENERIC_TITLE_VALUES: frozenset[str] = frozenset(
+    {"untitled", "document", "microsoft word", "new document", "none", "null"}
+)
+
+
+def _is_meaningful_title(text: str | None) -> bool:
+    if not text or not isinstance(text, str):
+        return False
+    normalized = normalize_inline_text(text)
+    if not normalized or len(normalized) < 3:
+        return False
+    if normalized.casefold() in _GENERIC_TITLE_VALUES:
+        return False
+    return True
+
+
+def _is_generic_anchor_text(text: str | None) -> bool:
+    if not text or not isinstance(text, str):
+        return True
+    normalized = normalize_inline_text(text)
+    if not normalized:
+        return True
+    stripped = normalized.strip(" .!?:;…-–—()[]").casefold()
+    if stripped in _GENERIC_ANCHOR_EXACT:
+        return True
+    if _GENERIC_ANCHOR_SUFFIX_RE.search(normalized):
+        return True
+    return False
+
+
+def _is_admin_boilerplate_line(line: str) -> bool:
+    lowered = line.casefold()
+    if _ADMIN_HEADER_PREFIX_RE.match(lowered):
+        return True
+    cleaned_alpha = re.sub(r"[\s\-–—_.,:;/\\|*•]+", " ", lowered).strip()
+    if cleaned_alpha in _ADMIN_HEADER_EXACT:
+        return True
+    # Pure punctuation, separators, or page numbers like "1", "- 2 -"
+    if not re.search(r"[a-zA-ZÀ-ỹ]", line):
+        return True
+    return False
+
+
+def _extract_title_from_tika_text(content_text: str | None) -> str | None:
+    if not content_text or not isinstance(content_text, str):
+        return None
+    for raw_line in content_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = normalize_inline_text(raw_line)
+        if len(line) < 6:
+            continue
+        if _is_admin_boilerplate_line(line):
+            continue
+        return line[:200]
+    return None
+
+
 def resolve_attachment_title(
     dc_title: str | None,
     anchor_text: str | None,
     filename_or_url: str,
+    *,
+    content_text: str | None = None,
 ) -> str:
-    """Resolve attachment title in strict priority: dc:title -> anchor_text -> cleaned filename."""
-    for candidate in (dc_title, anchor_text):
-        if isinstance(candidate, str):
-            normalized = normalize_inline_text(candidate)
-            if normalized:
-                return normalized
+    """Resolve attachment title preferring metadata, specific anchor text, Tika heading, then fallback."""
+    if _is_meaningful_title(dc_title):
+        return normalize_inline_text(str(dc_title))
+
+    normalized_anchor = normalize_inline_text(anchor_text) if isinstance(anchor_text, str) else ""
+    if normalized_anchor and not _is_generic_anchor_text(normalized_anchor):
+        return normalized_anchor
+
+    heading_from_text = _extract_title_from_tika_text(content_text)
+    if heading_from_text:
+        return heading_from_text
+
+    if normalized_anchor:
+        return normalized_anchor
+
     return clean_filename_to_title(filename_or_url)
 
 
@@ -298,10 +406,16 @@ class TikaClient:
             )
 
         first = payload[0]
+        resolved_title: str | None = None
+        for key in _TITLE_METADATA_KEYS:
+            candidate = _parse_tika_str(first.get(key))
+            if _is_meaningful_title(candidate):
+                resolved_title = candidate
+                break
         return TikaRawResult(
             text=_extract_tika_text(first),
             n_pages=_parse_tika_int(first.get("xmpTPg:NPages")),
-            dc_title=_parse_tika_str(first.get("dc:title")),
+            dc_title=resolved_title,
             published_at=_parse_tika_datetime(first),
             metadata=first,
         )
@@ -332,6 +446,7 @@ def extract_attachment_document(
         tika_result.dc_title,
         anchor_text,
         url_or_filename,
+        content_text=tika_result.text,
     )
     if not title_raw:
         title_raw = normalize_inline_text(url_or_filename) or f"Tài liệu {normalized_type.upper()}"
