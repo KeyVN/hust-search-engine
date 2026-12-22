@@ -665,6 +665,8 @@ def upsert_crawled_document(
         )
     if not clean_hash:
         raise ValueError("content_hash must not be blank")
+    if http_status is None or not (200 <= int(http_status) <= 299):
+        return "SKIPPED_NON_2XX"
 
     effective_crawled_at = crawled_at or datetime.now(timezone.utc)
 

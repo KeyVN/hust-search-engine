@@ -208,7 +208,7 @@ def _build_worker_settings(
     max_pages_per_worker: int | None,
     pages_crawled_so_far: int,
 ) -> CrawlerSettings:
-    default_cap = max(len(batch_urls) * 2, 1)
+    default_cap = max(len(batch_urls), 1)
     if max_pages_per_worker is not None:
         worker_max_pages = max(1, int(max_pages_per_worker))
     elif base_settings.max_pages > 0:
@@ -219,6 +219,7 @@ def _build_worker_settings(
 
     return replace(
         base_settings,
+        max_depth=0,
         max_pages=worker_max_pages,
         seed_urls=tuple(batch_urls),
     )
@@ -260,9 +261,24 @@ def _match_leased_doc_id(
         return raw_doc_id
     raw_url = str(getattr(item, "canonical_url", "") or "").strip()
     if raw_url:
-        canon = canonicalize_url(raw_url)
-        if canon in leased_doc_id_by_url:
+        try:
+            canon = canonicalize_url(raw_url)
+        except ValueError:
+            canon = ""
+        if canon and canon in leased_doc_id_by_url:
             return leased_doc_id_by_url[canon]
+    raw_origin_url = str(getattr(item, "origin_url", "") or "").strip()
+    if raw_origin_url:
+        try:
+            origin_canon = canonicalize_url(raw_origin_url)
+        except ValueError:
+            origin_canon = ""
+        if origin_canon:
+            if origin_canon in leased_doc_id_by_url:
+                return leased_doc_id_by_url[origin_canon]
+            origin_doc_id = compute_doc_id(origin_canon)
+            if origin_doc_id in leased_doc_id_set:
+                return origin_doc_id
     return None
 
 
@@ -417,6 +433,7 @@ class _WaveTracking:
     seen_outlinks: set[str] = field(default_factory=set)
     healthy_workers: list[_WorkerBatchResult] = field(default_factory=list)
     done_ids: dict[str, list[str]] = field(default_factory=dict)
+    discovered_done_ids: list[str] = field(default_factory=list)
     failed_reasons: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     resolved_ids: dict[str, set[str]] = field(default_factory=dict)
     pending_attachments: list[Any] = field(default_factory=list)
@@ -602,6 +619,16 @@ def _process_worker_items(
                 **ctx.db_kwargs,
             )
             increment_doc_type(metrics.doc_type_counts, item.doc_type)
+            item_doc_id = str(getattr(item, "doc_id", "") or "").strip()
+            if upsert_result == "SKIPPED_NON_2XX":
+                metrics.errors_count += 1
+                if matched_doc_id is not None:
+                    tracking.failed_reasons[wid].setdefault(
+                        f"non_2xx_http_{item.http_status}", []
+                    ).append(matched_doc_id)
+                    tracking.resolved_ids[wid].add(matched_doc_id)
+                continue
+
             if upsert_result == "UPSERTED":
                 metrics.html_upserted += 1
             else:
@@ -615,6 +642,8 @@ def _process_worker_items(
             if matched_doc_id is not None:
                 tracking.done_ids[wid].append(matched_doc_id)
                 tracking.resolved_ids[wid].add(matched_doc_id)
+            if item_doc_id and item_doc_id != matched_doc_id:
+                tracking.discovered_done_ids.append(item_doc_id)
 
         elif _is_attachment_item(item):
             tracking.pending_attachments.append(item)
@@ -735,6 +764,16 @@ def _drain_tika_futures(
             **ctx.db_kwargs,
         )
         increment_doc_type(metrics.doc_type_counts, extracted.doc_type)
+        item_doc_id = str(getattr(item, "doc_id", "") or "").strip()
+        if upsert_result == "SKIPPED_NON_2XX":
+            metrics.errors_count += 1
+            if outcome.matched_doc_id is not None:
+                tracking.failed_reasons[wid].setdefault(
+                    f"non_2xx_http_{item.http_status}", []
+                ).append(outcome.matched_doc_id)
+                tracking.resolved_ids[wid].add(outcome.matched_doc_id)
+            continue
+
         if upsert_result == "UPSERTED":
             metrics.attachment_upserted += 1
         else:
@@ -743,6 +782,8 @@ def _drain_tika_futures(
         if outcome.matched_doc_id is not None:
             tracking.done_ids[wid].append(outcome.matched_doc_id)
             tracking.resolved_ids[wid].add(outcome.matched_doc_id)
+        if item_doc_id and item_doc_id != outcome.matched_doc_id:
+            tracking.discovered_done_ids.append(item_doc_id)
 
 
 def _finalize_wave_frontier(
@@ -776,11 +817,26 @@ def _finalize_wave_frontier(
                 **ctx.db_kwargs,
             )
 
+    if tracking.discovered_done_ids:
+        all_worker_done = {
+            doc_id
+            for ids in tracking.done_ids.values()
+            for doc_id in ids
+        }
+        extra_done_ids = [
+            doc_id
+            for doc_id in dict.fromkeys(tracking.discovered_done_ids)
+            if doc_id not in all_worker_done
+        ]
+        if extra_done_ids:
+            ctx.db_call(ctx.mark_done_fn, extra_done_ids, **ctx.db_kwargs)
+
     if tracking.outlink_candidates:
         seeded_count = ctx.db_call(
             ctx.seed_urls_fn,
             tracking.outlink_candidates,
             discovery_source="outlink",
+            skip_already_crawled=True,
             **ctx.db_kwargs,
         )
         metrics.new_urls_seeded += max(0, int(seeded_count or 0))

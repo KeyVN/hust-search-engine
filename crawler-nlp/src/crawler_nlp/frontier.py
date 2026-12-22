@@ -279,6 +279,21 @@ def _filter_already_crawled_ids(cur: Any, doc_ids: Sequence[str]) -> set[str]:
     return {str(row[0]).strip() for row in cur.fetchall() if row and row[0]}
 
 
+def _filter_terminal_frontier_ids(cur: Any, doc_ids: Sequence[str]) -> set[str]:
+    if not doc_ids:
+        return set()
+    cur.execute(
+        """
+        SELECT doc_id
+        FROM crawl_frontier
+        WHERE doc_id = ANY(%s)
+          AND status IN ('DONE', 'SKIPPED')
+        """,
+        (list(doc_ids),),
+    )
+    return {str(row[0]).strip() for row in cur.fetchall() if row and row[0]}
+
+
 def _insert_seed_chunks(
     cur: Any,
     seeds: Sequence[_PreparedSeed],
@@ -289,11 +304,11 @@ def _insert_seed_chunks(
     for chunk in _chunked(seeds, _DB_CHUNK_SIZE):
         candidates = list(chunk)
         if skip_already_crawled:
-            crawled_ids = _filter_already_crawled_ids(
-                cur,
-                [seed.doc_id for seed in candidates],
+            doc_ids = [seed.doc_id for seed in candidates]
+            blocked_ids = _filter_already_crawled_ids(cur, doc_ids) | _filter_terminal_frontier_ids(
+                cur, doc_ids
             )
-            candidates = [seed for seed in candidates if seed.doc_id not in crawled_ids]
+            candidates = [seed for seed in candidates if seed.doc_id not in blocked_ids]
         if not candidates:
             continue
 
@@ -376,7 +391,7 @@ def seed_frontier_urls(
     discovery_source: str = "seed",
     default_depth: int = 0,
     default_priority: int = 0,
-    skip_already_crawled: bool = False,
+    skip_already_crawled: bool | None = None,
     dsn: str | None = None,
     conn: Any | None = None,
     conn_factory: Callable[[], Any] | None = None,
@@ -391,12 +406,18 @@ def seed_frontier_urls(
     if not prepared:
         return 0
 
+    effective_skip_crawled = (
+        bool(skip_already_crawled)
+        if skip_already_crawled is not None
+        else (discovery_source or "").strip().lower() == "outlink"
+    )
+
     with _use_db(dsn=dsn, conn=conn, conn_factory=conn_factory) as db_conn:
         with db_conn.cursor() as cur:
             return _insert_seed_chunks(
                 cur,
                 prepared,
-                skip_already_crawled=skip_already_crawled,
+                skip_already_crawled=effective_skip_crawled,
             )
 
 
