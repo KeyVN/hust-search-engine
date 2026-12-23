@@ -56,11 +56,6 @@
   // DOM Elements
   const el = {
     brandReset: document.getElementById('brand-reset'),
-    healthDot: document.getElementById('health-dot'),
-    healthStatusText: document.getElementById('health-status-text'),
-    healthDocCount: document.getElementById('health-doc-count'),
-    healthSynonymCount: document.getElementById('health-synonym-count'),
-    healthTokenizerState: document.getElementById('health-tokenizer-state'),
 
     searchForm: document.getElementById('search-form'),
     searchInput: document.getElementById('search-input'),
@@ -397,30 +392,6 @@
   }
 
   // --- API Calls ---
-
-  async function fetchHealth() {
-    try {
-      const res = await fetch('/api/health', { headers: { Accept: 'application/json' } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-
-      const status = String(data.status || 'UNKNOWN').toUpperCase();
-      const isUp = status === 'UP' || status === 'OK';
-      const tokenizerOk = Boolean(data.tokenizerReachable);
-
-      el.healthDot.className = 'status-dot ' + (isUp ? (tokenizerOk ? 'status-ok' : 'status-warn') : 'status-err');
-      el.healthStatusText.textContent = isUp ? 'Sẵn sàng' : status;
-      el.healthDocCount.textContent = formatNumber(Number(data.docCount ?? 0));
-      el.healthSynonymCount.textContent = formatNumber(Number(data.synonymRuleCount ?? 0));
-      el.healthTokenizerState.textContent = tokenizerOk ? 'Kết nối' : 'Dự phòng';
-    } catch (_) {
-      el.healthDot.className = 'status-dot status-err';
-      el.healthStatusText.textContent = 'Mất kết nối';
-      el.healthDocCount.textContent = '--';
-      el.healthSynonymCount.textContent = '--';
-      el.healthTokenizerState.textContent = 'Lỗi';
-    }
-  }
 
   async function fetchFacets() {
     try {
@@ -1372,7 +1343,6 @@
     state = readStateFromUrl();
     bindEvents();
     syncControlsFromState();
-    fetchHealth();
     fetchFacets();
 
     if (state.q || hasActiveFilters()) {

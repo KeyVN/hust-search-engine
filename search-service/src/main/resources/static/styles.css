@@ -197,63 +197,6 @@ code {
   color: var(--text-muted);
 }
 
-/* Compact Quiet Health Status Strip */
-.health-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 0.8rem;
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.health-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  display: inline-block;
-  flex-shrink: 0;
-}
-
-.status-dot.status-ok {
-  background: var(--status-ok);
-}
-
-.status-dot.status-warn {
-  background: var(--status-warn);
-}
-
-.status-dot.status-err {
-  background: var(--status-err);
-}
-
-.status-dot.status-loading {
-  background: #A8A29E;
-}
-
-.health-sep {
-  color: var(--border-strong);
-  user-select: none;
-}
-
-.health-metric {
-  white-space: nowrap;
-}
-
-.health-metric strong {
-  color: var(--text-primary);
-  font-weight: 500;
-}
-
 /* ==========================================================================
    Search Band & Autocomplete
    ========================================================================== */
@@ -1806,17 +1749,6 @@ code {
   }
 
   .shortcut-keycap {
-    display: none;
-  }
-
-  .health-bar {
-    width: 100%;
-    font-size: 0.76rem;
-    gap: 6px;
-  }
-
-  .health-sep-tok,
-  .health-metric-tok {
     display: none;
   }
 
