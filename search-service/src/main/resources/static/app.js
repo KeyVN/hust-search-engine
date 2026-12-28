@@ -65,8 +65,6 @@
     sampleChips: document.querySelectorAll('.sample-chip'),
 
     presetBtns: document.querySelectorAll('.preset-btn'),
-    toggleSynonyms: document.getElementById('toggle-synonyms'),
-    togglePrf: document.getElementById('toggle-prf'),
     prfParamsBox: document.getElementById('prf-params-box'),
     rangePrfK: document.getElementById('range-prf-k'),
     inputPrfK: document.getElementById('input-prf-k'),
@@ -339,8 +337,6 @@
     el.searchInput.value = state.q;
     syncSearchInputAffordances();
 
-    el.toggleSynonyms.checked = state.useSynonyms;
-    el.togglePrf.checked = state.usePrf;
     el.rangePrfK.value = String(state.prfK);
     el.inputPrfK.value = String(state.prfK);
     el.rangePrfM.value = String(state.prfM);
@@ -1253,21 +1249,6 @@
         }
       });
     });
-
-    const bindIrToggle = (checkboxEl, key) => {
-      checkboxEl.addEventListener('change', () => {
-        state[key] = checkboxEl.checked;
-        state.page = 0;
-        if (state.q || hasActiveFilters()) {
-          executeSearch();
-        } else {
-          syncControlsFromState();
-        }
-      });
-    };
-
-    bindIrToggle(el.toggleSynonyms, 'useSynonyms');
-    bindIrToggle(el.togglePrf, 'usePrf');
 
     const bindPrfParam = (key, rangeEl, inputEl, min, max) => {
       const applyChange = (rawVal) => {
