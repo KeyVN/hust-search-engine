@@ -62,6 +62,7 @@ from crawler_nlp.url_utils import (
     extract_subdomain,
     is_allowed_hust_url,
     is_crawler_trap,
+    is_moderation_blocked_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -245,6 +246,10 @@ def _collect_page_outlinks(
         if detect_doc_type(canon) is None:
             continue
         if is_crawler_trap(canon):
+            continue
+        anchor_text = "" if isinstance(link, str) else str(getattr(link, "anchor_text", "") or "")
+        blocked, _ = is_moderation_blocked_url(canon, anchor_text)
+        if blocked:
             continue
         candidates.append(canon)
     return candidates
@@ -487,7 +492,13 @@ def _run_single_worker(
         elif is_crawler_trap(target.canonical_url):
             skipped_reasons.setdefault("crawler_trap", []).append(target.doc_id)
         else:
-            valid_targets.append(target)
+            mod_blocked, mod_reason = is_moderation_blocked_url(target.canonical_url)
+            if mod_blocked:
+                skipped_reasons.setdefault(
+                    f"moderation_blocked:{mod_reason or 'url_blocked'}", []
+                ).append(target.doc_id)
+            else:
+                valid_targets.append(target)
 
     for reason, skip_ids in skipped_reasons.items():
         ctx.db_call(ctx.mark_skipped_fn, skip_ids, reason=reason, **ctx.db_kwargs)
@@ -618,6 +629,7 @@ def _process_worker_items(
                 crawled_at=item.crawled_at,
                 sapo=item.sapo,
                 outlinks=item.outlinks,
+                external_outlinks=getattr(item, "external_outlinks", ()),
                 **ctx.db_kwargs,
             )
             increment_doc_type(metrics.doc_type_counts, item.doc_type)
@@ -627,6 +639,13 @@ def _process_worker_items(
                 if matched_doc_id is not None:
                     tracking.failed_reasons[wid].setdefault(
                         f"non_2xx_http_{item.http_status}", []
+                    ).append(matched_doc_id)
+                    tracking.resolved_ids[wid].add(matched_doc_id)
+                continue
+            if upsert_result in ("MODERATED_REJECTED", "MODERATED_QUARANTINED"):
+                if matched_doc_id is not None:
+                    tracking.skipped_reasons.setdefault(wid, {}).setdefault(
+                        f"moderation_blocked:{upsert_result.lower()}", []
                     ).append(matched_doc_id)
                     tracking.resolved_ids[wid].add(matched_doc_id)
                 continue
@@ -779,6 +798,13 @@ def _drain_tika_futures(
             if outcome.matched_doc_id is not None:
                 tracking.failed_reasons[wid].setdefault(
                     f"non_2xx_http_{item.http_status}", []
+                ).append(outcome.matched_doc_id)
+                tracking.resolved_ids[wid].add(outcome.matched_doc_id)
+            continue
+        if upsert_result in ("MODERATED_REJECTED", "MODERATED_QUARANTINED"):
+            if outcome.matched_doc_id is not None:
+                tracking.skipped_reasons.setdefault(wid, {}).setdefault(
+                    f"moderation_blocked:{upsert_result.lower()}", []
                 ).append(outcome.matched_doc_id)
                 tracking.resolved_ids[wid].add(outcome.matched_doc_id)
             continue

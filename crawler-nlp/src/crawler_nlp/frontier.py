@@ -13,6 +13,7 @@ from crawler_nlp.url_utils import (
     extract_subdomain,
     is_allowed_hust_url,
     is_crawler_trap,
+    is_moderation_blocked_url,
 )
 
 connect_db = _db_module.connect_db
@@ -209,6 +210,14 @@ def _prepare_seed(
     if detect_doc_type(canon) is None:
         return None
     if is_crawler_trap(canon):
+        return None
+    anchor_text = ""
+    if isinstance(entry, Mapping):
+        anchor_text = str(entry.get("anchor_text") or "").strip()
+    elif not isinstance(entry, str):
+        anchor_text = str(getattr(entry, "anchor_text", "") or "").strip()
+    blocked, _ = is_moderation_blocked_url(canon, anchor_text)
+    if blocked:
         return None
 
     subdomain = extract_subdomain(canon)

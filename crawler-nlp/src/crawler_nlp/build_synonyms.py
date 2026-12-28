@@ -10,7 +10,7 @@ from typing import Iterable, Sequence
 
 from gensim.models import FastText, Word2Vec
 
-from crawler_nlp.db import connect_db
+from crawler_nlp.db import connect_db, ensure_schema_once
 from crawler_nlp.nlp import VIETNAMESE_STOPWORDS
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "hust_synonyms.txt"
@@ -65,15 +65,18 @@ def validate_solr_synonym_lines(lines: Iterable[str]) -> int:
 
 
 def load_segmented_corpus_from_db(dsn: str | None = None) -> list[list[str]]:
-    """Fetch non-empty content_segmented documents from PostgreSQL."""
+    """Fetch non-empty content_segmented documents with APPROVED moderation status from PostgreSQL."""
     sentences: list[list[str]] = []
     with connect_db(dsn) as conn:
+        ensure_schema_once(conn)
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT content_segmented
                 FROM crawled_documents
-                WHERE content_segmented IS NOT NULL AND content_segmented <> ''
+                WHERE content_segmented IS NOT NULL
+                  AND content_segmented <> ''
+                  AND COALESCE(moderation_status, 'APPROVED') = 'APPROVED'
                 """
             )
             for (content_segmented,) in cur.fetchall():

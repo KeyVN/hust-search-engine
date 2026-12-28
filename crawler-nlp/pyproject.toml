@@ -31,7 +31,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-crawler_nlp = ["*.txt"]
+crawler_nlp = ["*.txt", "*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

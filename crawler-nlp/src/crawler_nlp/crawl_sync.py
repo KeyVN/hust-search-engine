@@ -10,6 +10,7 @@ import httpx
 
 import crawler_nlp.db as _db_module
 import crawler_nlp.ingest_json as _ingest_json
+from crawler_nlp.content_moderator import moderate_document
 from crawler_nlp.ingest_json import (
     MAX_BATCH_SIZE,
     load_pending_documents_from_db,
@@ -277,11 +278,14 @@ INSERT INTO crawled_documents (
     is_scanned,
     consecutive_failures,
     sync_status,
+    moderation_status,
+    moderation_score,
+    moderation_reason,
     published_at,
     crawled_at,
     updated_at
 ) VALUES (
-    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'PENDING_UPSERT', %s, %s, NOW()
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'PENDING_UPSERT', 'APPROVED', %s, NULL, %s, %s, NOW()
 )
 ON CONFLICT (doc_id) DO UPDATE SET
     canonical_url = EXCLUDED.canonical_url,
@@ -301,6 +305,54 @@ ON CONFLICT (doc_id) DO UPDATE SET
     is_scanned = EXCLUDED.is_scanned,
     consecutive_failures = 0,
     sync_status = 'PENDING_UPSERT',
+    moderation_status = 'APPROVED',
+    moderation_score = EXCLUDED.moderation_score,
+    moderation_reason = NULL,
+    published_at = EXCLUDED.published_at,
+    crawled_at = EXCLUDED.crawled_at,
+    updated_at = NOW()
+"""
+
+_UPSERT_MODERATED_DOC_SQL = """
+INSERT INTO crawled_documents (
+    doc_id,
+    canonical_url,
+    subdomain,
+    doc_type,
+    title_raw,
+    content_hash,
+    etag,
+    last_modified,
+    http_status,
+    is_scanned,
+    consecutive_failures,
+    sync_status,
+    moderation_status,
+    moderation_score,
+    moderation_reason,
+    published_at,
+    crawled_at,
+    updated_at
+) VALUES (
+    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, 'DELETED', %s, %s, %s, %s, %s, NOW()
+)
+ON CONFLICT (doc_id) DO UPDATE SET
+    canonical_url = EXCLUDED.canonical_url,
+    subdomain = EXCLUDED.subdomain,
+    doc_type = EXCLUDED.doc_type,
+    title_raw = EXCLUDED.title_raw,
+    content_hash = EXCLUDED.content_hash,
+    etag = EXCLUDED.etag,
+    last_modified = EXCLUDED.last_modified,
+    http_status = EXCLUDED.http_status,
+    is_scanned = EXCLUDED.is_scanned,
+    sync_status = CASE
+        WHEN crawled_documents.sync_status = 'DELETED' THEN 'DELETED'
+        ELSE 'PENDING_DELETE'
+    END,
+    moderation_status = EXCLUDED.moderation_status,
+    moderation_score = EXCLUDED.moderation_score,
+    moderation_reason = EXCLUDED.moderation_reason,
     published_at = EXCLUDED.published_at,
     crawled_at = EXCLUDED.crawled_at,
     updated_at = NOW()
@@ -332,7 +384,14 @@ def _load_clean_inlink_texts(
     if clean_targets is not None and not clean_targets:
         return {}
 
-    cur.execute("SELECT COUNT(DISTINCT source_doc_id) FROM document_links")
+    cur.execute(
+        """
+        SELECT COUNT(DISTINCT dl.source_doc_id)
+        FROM document_links dl
+        LEFT JOIN crawled_documents src ON src.doc_id = dl.source_doc_id
+        WHERE (src.doc_id IS NULL OR COALESCE(src.moderation_status, 'APPROVED') = 'APPROVED')
+        """
+    )
     total_row = cur.fetchone()
     total_source_docs = int(total_row[0]) if total_row and total_row[0] is not None else 0
     if total_source_docs == 0:
@@ -341,17 +400,21 @@ def _load_clean_inlink_texts(
     if clean_targets is not None and total_source_docs < min_source_docs:
         cur.execute(
             """
-            SELECT source_doc_id, target_doc_id, target_url, anchor_text, extended_text
-            FROM document_links
-            WHERE target_doc_id = ANY(%s)
+            SELECT dl.source_doc_id, dl.target_doc_id, dl.target_url, dl.anchor_text, dl.extended_text
+            FROM document_links dl
+            LEFT JOIN crawled_documents src ON src.doc_id = dl.source_doc_id
+            WHERE dl.target_doc_id = ANY(%s)
+              AND (src.doc_id IS NULL OR COALESCE(src.moderation_status, 'APPROVED') = 'APPROVED')
             """,
             (clean_targets,),
         )
     else:
         cur.execute(
             """
-            SELECT source_doc_id, target_doc_id, target_url, anchor_text, extended_text
-            FROM document_links
+            SELECT dl.source_doc_id, dl.target_doc_id, dl.target_url, dl.anchor_text, dl.extended_text
+            FROM document_links dl
+            LEFT JOIN crawled_documents src ON src.doc_id = dl.source_doc_id
+            WHERE (src.doc_id IS NULL OR COALESCE(src.moderation_status, 'APPROVED') = 'APPROVED')
             """
         )
 
@@ -404,6 +467,7 @@ def _refresh_inlinks_in_conn(
                 FROM crawled_documents
                 WHERE doc_id = ANY(%s)
                   AND sync_status NOT IN ('PENDING_DELETE', 'DELETED')
+                  AND COALESCE(moderation_status, 'APPROVED') = 'APPROVED'
                 """,
                 (clean_targets,),
             )
@@ -414,6 +478,7 @@ def _refresh_inlinks_in_conn(
                        structured_search_text, content_raw
                 FROM crawled_documents
                 WHERE sync_status NOT IN ('PENDING_DELETE', 'DELETED')
+                  AND COALESCE(moderation_status, 'APPROVED') = 'APPROVED'
                   AND (
                     (inlink_text_raw IS NOT NULL AND inlink_text_raw <> '')
                     OR doc_id IN (
@@ -618,6 +683,45 @@ def refresh_inlinks_for_documents(
         )
 
 
+def _delete_bidirectional_links_in_conn(
+    db_conn: Any,
+    doc_id: str,
+    *,
+    max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
+    min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
+) -> None:
+    """Remove all document_links referencing doc_id as source OR target and refresh affected targets."""
+    clean_id = doc_id.strip()
+    if not clean_id:
+        return
+    with db_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT target_doc_id
+            FROM document_links
+            WHERE source_doc_id = %s
+              AND target_doc_id IS NOT NULL
+            """,
+            (clean_id,),
+        )
+        affected_targets = [
+            str(row[0]).strip()
+            for row in cur.fetchall()
+            if row and row[0] and str(row[0]).strip() != clean_id
+        ]
+        cur.execute(
+            "DELETE FROM document_links WHERE source_doc_id = %s OR target_doc_id = %s",
+            (clean_id, clean_id),
+        )
+    if affected_targets:
+        _refresh_inlinks_in_conn(
+            db_conn,
+            affected_targets,
+            max_doc_freq_ratio=max_doc_freq_ratio,
+            min_source_docs=min_source_docs,
+        )
+
+
 def upsert_crawled_document(
     doc_id: str,
     canonical_url: str,
@@ -635,17 +739,20 @@ def upsert_crawled_document(
     *,
     sapo: str | None = None,
     outlinks: Sequence[Any] | None = None,
+    external_outlinks: Sequence[str] | None = None,
+    run_moderation: bool = True,
     max_doc_freq_ratio: float = DEFAULT_BOILERPLATE_MAX_DOC_FREQ_RATIO,
     min_source_docs: int = DEFAULT_BOILERPLATE_MIN_SOURCE_DOCS,
     dsn: str | None = None,
     conn: Any | None = None,
     conn_factory: Callable[[], Any] | None = None,
 ) -> str:
-    """Persist a crawled document, skipping re-tokenization/sync if already SYNCED and unchanged.
+    """Persist a crawled document after content moderation, skipping re-tokenization if unchanged.
 
-    Returns 'UNCHANGED' if an existing SYNCED row matches content_hash; otherwise
-    enriches with incoming links, tokenizes 3-part fields with PyVi, upserts as
-    PENDING_UPSERT, and returns 'UPSERTED'.
+    Returns 'MODERATED_REJECTED' or 'MODERATED_QUARANTINED' when blocked by content moderation
+    (never moves sync_status to PENDING_UPSERT and deletes bidirectional document_links);
+    'UNCHANGED' if an existing SYNCED row matches content_hash; otherwise upserts as
+    PENDING_UPSERT and returns 'UPSERTED'.
     """
     clean_doc_id = doc_id.strip()
     clean_url = canonical_url.strip()
@@ -669,6 +776,55 @@ def upsert_crawled_document(
         return "SKIPPED_NON_2XX"
 
     effective_crawled_at = crawled_at or datetime.now(timezone.utc)
+    effective_sapo = normalize_inline_text(sapo) if sapo is not None else ""
+    raw_body = content_raw or ""
+    moderation_score = 0.0
+
+    if run_moderation:
+        combined_outlinks: list[Any] = []
+        if outlinks:
+            combined_outlinks.extend(outlinks)
+        if external_outlinks:
+            combined_outlinks.extend(external_outlinks)
+        mod_result = moderate_document(
+            url=clean_url,
+            title=title_raw or "",
+            intro=effective_sapo,
+            content=raw_body,
+            outlinks=combined_outlinks,
+        )
+        moderation_score = mod_result.score
+        if mod_result.is_blocked:
+            reason_str = "; ".join(mod_result.reasons)[:1000] if mod_result.reasons else None
+            with _use_db(dsn=dsn, conn=conn, conn_factory=conn_factory) as db_conn:
+                with db_conn.cursor() as cur:
+                    cur.execute(
+                        _UPSERT_MODERATED_DOC_SQL,
+                        (
+                            clean_doc_id,
+                            clean_url,
+                            clean_subdomain,
+                            clean_doc_type,
+                            title_raw,
+                            clean_hash,
+                            etag,
+                            last_modified,
+                            http_status,
+                            bool(is_scanned),
+                            mod_result.status,
+                            mod_result.score,
+                            reason_str,
+                            published_at,
+                            effective_crawled_at,
+                        ),
+                    )
+                _delete_bidirectional_links_in_conn(
+                    db_conn,
+                    clean_doc_id,
+                    max_doc_freq_ratio=max_doc_freq_ratio,
+                    min_source_docs=min_source_docs,
+                )
+            return f"MODERATED_{mod_result.status}"
 
     with _use_db(dsn=dsn, conn=conn, conn_factory=conn_factory) as db_conn:
         with db_conn.cursor() as cur:
@@ -695,6 +851,9 @@ def upsert_crawled_document(
                             etag = %s,
                             last_modified = %s,
                             consecutive_failures = 0,
+                            moderation_status = 'APPROVED',
+                            moderation_score = %s,
+                            moderation_reason = NULL,
                             updated_at = NOW()
                         WHERE doc_id = %s
                         """,
@@ -703,6 +862,7 @@ def upsert_crawled_document(
                             http_status,
                             etag,
                             last_modified,
+                            moderation_score,
                             clean_doc_id,
                         ),
                     )
@@ -723,8 +883,6 @@ def upsert_crawled_document(
                 min_source_docs=min_source_docs,
             )
             inlink_text_raw = inlink_map.get(clean_doc_id, "")
-            effective_sapo = normalize_inline_text(sapo) if sapo is not None else ""
-            raw_body = content_raw or ""
             fields = build_three_part_document_fields(
                 title_raw=title_raw or "",
                 sapo=effective_sapo,
@@ -752,6 +910,7 @@ def upsert_crawled_document(
                     clean_hash,
                     http_status,
                     bool(is_scanned),
+                    moderation_score,
                     published_at,
                     effective_crawled_at,
                 ),

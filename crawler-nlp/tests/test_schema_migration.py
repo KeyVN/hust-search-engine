@@ -630,3 +630,72 @@ def test_use_db_rolls_back_and_closes_non_cm_factory_connection_on_error() -> No
             raise RuntimeError("boom")
 
     assert events == ["rollback", "close"]
+
+
+def test_moderation_columns_auto_migrate_preserve_existing_rows_and_enforce_check() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    schema_sql = (repo_root / "infra" / "postgres" / "init" / "01-schema.sql").read_text(
+        encoding="utf-8"
+    )
+    assert "moderation_status VARCHAR(16) NOT NULL DEFAULT 'APPROVED'" in schema_sql
+    assert "moderation_score REAL NOT NULL DEFAULT 0" in schema_sql
+    assert "moderation_reason TEXT" in schema_sql
+    assert "idx_crawled_documents_moderation_status" in schema_sql
+
+    conn = _SQLitePostgresConnection(
+        """
+        CREATE TABLE crawled_documents (
+            doc_id CHAR(64) PRIMARY KEY,
+            canonical_url TEXT UNIQUE NOT NULL,
+            subdomain VARCHAR(255) NOT NULL,
+            doc_type VARCHAR(16) NOT NULL,
+            title_raw TEXT,
+            content_raw TEXT,
+            content_segmented TEXT,
+            etag VARCHAR(255),
+            last_modified VARCHAR(255),
+            content_hash CHAR(64),
+            http_status INT,
+            is_scanned BOOLEAN NOT NULL DEFAULT FALSE,
+            consecutive_failures INT NOT NULL DEFAULT 0,
+            sync_status VARCHAR(20) NOT NULL,
+            published_at TIMESTAMPTZ,
+            crawled_at TIMESTAMPTZ,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+    )
+    legacy_id = "e" * 64
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO crawled_documents (doc_id, canonical_url, subdomain, doc_type, title_raw, sync_status)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (legacy_id, "https://hust.edu.vn/legacy.html", "hust.edu.vn", "html", "Legacy", "SYNCED"),
+        )
+    conn.commit()
+
+    ensure_schema(conn)
+    ensure_schema(conn)
+
+    cols = _column_names(conn, "crawled_documents")
+    assert {"moderation_status", "moderation_score", "moderation_reason"} <= cols
+    assert "idx_crawled_documents_moderation_status" in _index_names(conn)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT moderation_status, moderation_score, moderation_reason FROM crawled_documents WHERE doc_id = %s",
+            (legacy_id,),
+        )
+        assert cur.fetchall() == [("APPROVED", 0.0, None)]
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO crawled_documents (doc_id, canonical_url, subdomain, doc_type, sync_status, moderation_status)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                ("9" * 64, "https://hust.edu.vn/bad-mod.html", "hust.edu.vn", "html", "SYNCED", "UNKNOWN"),
+            )

@@ -788,3 +788,15 @@ def is_crawler_trap(url: str) -> bool:
             return True
 
     return False
+
+
+def is_moderation_blocked_url(url: str, anchor_text: str = "") -> tuple[bool, str | None]:
+    """Return (blocked, primary_reason) using Tier-1 content moderation URL rules."""
+    if not url or not isinstance(url, str):
+        return False, None
+    from crawler_nlp.content_moderator import check_url_moderation
+
+    result = check_url_moderation(url, anchor_text)
+    if result.is_blocked:
+        return True, result.primary_reason
+    return False, None

@@ -130,6 +130,8 @@ def _process_crawled_page(
     increment_doc_type(doc_type_counts, item.doc_type)
     if result == "UPSERTED":
         return (1, 0)
+    if result in ("MODERATED_REJECTED", "MODERATED_QUARANTINED"):
+        return (0, 0)
     return (0, 1)
 
 
@@ -176,6 +178,8 @@ def _process_attachment(
     increment_doc_type(doc_type_counts, extracted.doc_type)
     if result == "UPSERTED":
         return (1, 0, 0)
+    if result in ("MODERATED_REJECTED", "MODERATED_QUARANTINED"):
+        return (0, 0, 0)
     return (0, 1, 0)
 
 

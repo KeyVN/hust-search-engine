@@ -68,6 +68,7 @@ from crawler_nlp.url_utils import (
     is_allowed_hust_url,
     is_crawler_trap,
     is_hub_url,
+    is_moderation_blocked_url,
     is_ssl_certificate_error,
 )
 
@@ -555,6 +556,7 @@ class ExtractedHtml:
     links: tuple[ExtractedLink, ...]
     sapo: str = ""
     outlinks: tuple[ExtractedLink, ...] = ()
+    external_outlinks: tuple[str, ...] = ()
 
 
 def _is_inside_boilerplate_container(tag: Tag) -> bool:
@@ -764,6 +766,8 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
     links_by_url: dict[str, ExtractedLink] = {}
     outlinks: list[ExtractedLink] = []
     seen_outlinks: set[tuple[str, str, str]] = set()
+    external_outlinks: list[str] = []
+    seen_external: set[str] = set()
 
     for anchor in soup.find_all("a", href=True):
         href = str(anchor.get("href") or "").strip()
@@ -786,7 +790,14 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
         if in_boilerplate:
             continue
         canon_target = safe_canonicalize_hust_url(resolved)
-        if canon_target is None or (canon_base_url and canon_target == canon_base_url):
+        if canon_target is None:
+            if resolved.lower().startswith(("http://", "https://")):
+                ext_key = resolved.lower()
+                if ext_key not in seen_external:
+                    seen_external.add(ext_key)
+                    external_outlinks.append(resolved)
+            continue
+        if canon_base_url and canon_target == canon_base_url:
             continue
         out_sig = (canon_target, text.lower(), extended_text.lower())
         if out_sig in seen_outlinks:
@@ -829,6 +840,7 @@ def extract_html_content(html: str, base_url: str) -> ExtractedHtml:
         links=tuple(links_by_url.values()),
         sapo=sapo,
         outlinks=tuple(outlinks),
+        external_outlinks=tuple(external_outlinks),
     )
 
 
@@ -1285,6 +1297,10 @@ class HustSpider(scrapy.Spider):
             canon = canonicalize_url(link.url)
             if is_crawler_trap(canon):
                 continue
+            blocked, mod_reason = is_moderation_blocked_url(canon, link.anchor_text)
+            if blocked:
+                logger.info("Skipping moderation-blocked child link %s (%s)", canon, mod_reason)
+                continue
             if canon in seen_canonical:
                 continue
             seen_canonical.add(canon)
@@ -1344,6 +1360,22 @@ class HustSpider(scrapy.Spider):
                 origin_url=origin_url,
                 http_status=response.status,
                 skip_reason="off_scope_redirect",
+            )
+            return
+
+        mod_blocked, mod_reason = is_moderation_blocked_url(
+            canonical_url,
+            str(response.meta.get("anchor_text") or ""),
+        )
+        if mod_blocked or "moderation_blocked" in response.flags:
+            effective_reason = mod_reason or "url_blocked"
+            logger.info("Skipping moderation-blocked URL: %s (%s)", canonical_url, effective_reason)
+            yield self._emit_skipped(
+                doc_id=doc_id,
+                canonical_url=canonical_url,
+                origin_url=origin_url,
+                http_status=None if "moderation_blocked" in response.flags else response.status,
+                skip_reason=f"moderation_blocked:{effective_reason}",
             )
             return
 
@@ -1536,6 +1568,7 @@ class HustSpider(scrapy.Spider):
             sapo=extracted.sapo,
             outlinks=outlinks,
             origin_url=origin_url,
+            external_outlinks=extracted.external_outlinks,
         )
 
         is_spa_domain = subdomain in self.spa_domains
@@ -1735,6 +1768,19 @@ class HustScopeDownloaderMiddleware:
             # Return synthetic empty response so Scrapy sends zero network traffic
             # and routes directly to HustSpider.parse() to emit skipped(off_scope_redirect).
             return Response(url=request.url, status=204, body=b"", request=request)
+        if not request.meta.get("is_robotstxt_request") and urlsplit(request.url).path != "/robots.txt":
+            blocked, _ = is_moderation_blocked_url(
+                request.url,
+                str(request.meta.get("anchor_text") or ""),
+            )
+            if blocked:
+                return Response(
+                    url=request.url,
+                    status=204,
+                    body=b"",
+                    request=request,
+                    flags=["moderation_blocked"],
+                )
         return None
 
 

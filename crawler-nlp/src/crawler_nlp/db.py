@@ -69,6 +69,9 @@ _CORE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         is_scanned BOOLEAN NOT NULL DEFAULT FALSE,
         consecutive_failures INT NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
         sync_status VARCHAR(20) NOT NULL CHECK (sync_status IN ('PENDING_UPSERT', 'SYNCED', 'PENDING_DELETE', 'DELETED', 'FAILED')),
+        moderation_status VARCHAR(16) NOT NULL DEFAULT 'APPROVED' CHECK (moderation_status IN ('APPROVED', 'QUARANTINED', 'REJECTED')),
+        moderation_score REAL NOT NULL DEFAULT 0,
+        moderation_reason TEXT,
         published_at TIMESTAMPTZ,
         crawled_at TIMESTAMPTZ,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -107,6 +110,10 @@ _CORE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS intro_segmented TEXT",
     "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS inlink_text_raw TEXT",
     "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS structured_search_text TEXT",
+    "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS moderation_status VARCHAR(16) NOT NULL DEFAULT 'APPROVED' CHECK (moderation_status IN ('APPROVED', 'QUARANTINED', 'REJECTED'))",
+    "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS moderation_score REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE crawled_documents ADD COLUMN IF NOT EXISTS moderation_reason TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_crawled_documents_moderation_status ON crawled_documents (moderation_status)",
 )
 
 SCHEMA_MIGRATION_STATEMENTS: tuple[str, ...] = (

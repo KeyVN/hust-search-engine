@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS crawled_documents (
     is_scanned BOOLEAN NOT NULL DEFAULT FALSE,
     consecutive_failures INT NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
     sync_status VARCHAR(20) NOT NULL CHECK (sync_status IN ('PENDING_UPSERT', 'SYNCED', 'PENDING_DELETE', 'DELETED', 'FAILED')),
+    moderation_status VARCHAR(16) NOT NULL DEFAULT 'APPROVED' CHECK (moderation_status IN ('APPROVED', 'QUARANTINED', 'REJECTED')),
+    moderation_score REAL NOT NULL DEFAULT 0,
+    moderation_reason TEXT,
     published_at TIMESTAMPTZ,
     crawled_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -26,6 +29,9 @@ CREATE TABLE IF NOT EXISTS crawled_documents (
 
 CREATE INDEX IF NOT EXISTS idx_crawled_documents_sync_status
     ON crawled_documents (sync_status);
+
+CREATE INDEX IF NOT EXISTS idx_crawled_documents_moderation_status
+    ON crawled_documents (moderation_status);
 
 CREATE INDEX IF NOT EXISTS idx_crawled_documents_subdomain
     ON crawled_documents (subdomain);

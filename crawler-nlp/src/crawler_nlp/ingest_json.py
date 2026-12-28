@@ -412,6 +412,7 @@ def load_pending_documents_from_db(dsn: str | None = None) -> list[PreparedDocum
                is_scanned, published_at, crawled_at
         FROM crawled_documents
         WHERE sync_status IN ('PENDING_UPSERT', 'FAILED')
+          AND COALESCE(moderation_status, 'APPROVED') = 'APPROVED'
         ORDER BY updated_at ASC
     """
     docs: list[PreparedDocument] = []

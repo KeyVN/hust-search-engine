@@ -149,6 +149,7 @@ class CrawledPagePayload:
     sapo: str = ""
     outlinks: tuple[DocumentLinkPayload, ...] = ()
     origin_url: str | None = None
+    external_outlinks: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +223,7 @@ def serialize_crawl_item(item: CrawlItem) -> dict[str, Any]:
                 for link in item.outlinks
             ],
             "origin_url": item.origin_url,
+            "external_outlinks": list(item.external_outlinks),
         }
     if isinstance(item, AttachmentDownloadPayload):
         return {
@@ -286,6 +288,11 @@ def deserialize_crawl_item(data: Mapping[str, Any]) -> CrawlItem:
             sapo=str(data.get("sapo") or ""),
             outlinks=parsed_outlinks,
             origin_url=data.get("origin_url"),
+            external_outlinks=tuple(
+                str(u).strip()
+                for u in (data.get("external_outlinks") or ())
+                if isinstance(u, str) and u.strip()
+            ),
         )
     if kind == "attachment":
         return AttachmentDownloadPayload(
