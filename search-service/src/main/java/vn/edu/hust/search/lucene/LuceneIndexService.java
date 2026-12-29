@@ -10,10 +10,13 @@ import org.apache.lucene.search.SearcherFactory;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.similarities.BM25Similarity;
+import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
+import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import vn.edu.hust.search.dto.BatchDocumentItem;
@@ -46,10 +49,25 @@ public class LuceneIndexService {
     private final Directory directory;
     private final IndexWriter indexWriter;
     private final SearcherManager searcherManager;
+    private final Similarity similarity;
     private final Object writeLock = new Object();
 
+    @Autowired
     public LuceneIndexService(@Value("${app.lucene.index-path:./data/lucene-index}") String indexPath) {
+        this(indexPath, 0.8f, 0.30f, 1.0f, 0.50f, 1.2f, 0.65f);
+    }
+
+    public LuceneIndexService(
+            String indexPath,
+            float titleK1,
+            float titleB,
+            float introK1,
+            float introB,
+            float contentK1,
+            float contentB
+    ) {
         this.analyzer = new VietnameseSegmentedAnalyzer();
+        this.similarity = buildPerFieldSimilarity(titleK1, titleB, introK1, introB, contentK1, contentB);
         try {
             Path path = Path.of(indexPath).toAbsolutePath().normalize();
             Files.createDirectories(path);
@@ -57,7 +75,7 @@ public class LuceneIndexService {
 
             IndexWriterConfig config = new IndexWriterConfig(this.analyzer);
             config.setOpenMode(IndexWriterConfig.OpenMode.CREATE_OR_APPEND);
-            config.setSimilarity(new BM25Similarity());
+            config.setSimilarity(this.similarity);
 
             this.indexWriter = new IndexWriter(this.directory, config);
             this.indexWriter.commit();
@@ -66,7 +84,7 @@ public class LuceneIndexService {
                 public IndexSearcher newSearcher(org.apache.lucene.index.IndexReader reader,
                                                  org.apache.lucene.index.IndexReader previousReader) {
                     IndexSearcher searcher = new IndexSearcher(reader);
-                    searcher.setSimilarity(new BM25Similarity());
+                    searcher.setSimilarity(LuceneIndexService.this.similarity);
                     return searcher;
                 }
             });
@@ -74,6 +92,43 @@ public class LuceneIndexService {
         } catch (IOException ex) {
             throw new UncheckedIOException("Failed to initialize Lucene index at " + indexPath, ex);
         }
+    }
+
+    public static Similarity buildPerFieldSimilarity() {
+        return buildPerFieldSimilarity(0.8f, 0.30f, 1.0f, 0.50f, 1.2f, 0.65f);
+    }
+
+    public static Similarity buildPerFieldSimilarity(
+            float titleK1,
+            float titleB,
+            float introK1,
+            float introB,
+            float contentK1,
+            float contentB
+    ) {
+        BM25Similarity titleSim = new BM25Similarity(titleK1, titleB);
+        BM25Similarity introSim = new BM25Similarity(introK1, introB);
+        BM25Similarity contentSim = new BM25Similarity(contentK1, contentB);
+        BM25Similarity defaultSim = new BM25Similarity(1.2f, 0.75f);
+        return new PerFieldSimilarityWrapper() {
+            @Override
+            public Similarity get(String name) {
+                if (LuceneSchema.TITLE.equals(name) || LuceneSchema.TITLE_ASCII.equals(name)) {
+                    return titleSim;
+                }
+                if (LuceneSchema.INTRO.equals(name) || LuceneSchema.INTRO_ASCII.equals(name)) {
+                    return introSim;
+                }
+                if (LuceneSchema.CONTENT.equals(name) || LuceneSchema.CONTENT_ASCII.equals(name)) {
+                    return contentSim;
+                }
+                return defaultSim;
+            }
+        };
+    }
+
+    public Similarity getSimilarity() {
+        return similarity;
     }
 
     public VietnameseSegmentedAnalyzer getAnalyzer() {

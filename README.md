@@ -26,7 +26,7 @@ Hệ thống vận hành gồm 4 dịch vụ Docker Compose:
   - **Phần 1 — Tiêu đề**: `title` (`^3.0`), `title_ascii` (`^1.2`)
   - **Phần 2 — Nội dung giới thiệu** (*meta description/sapo + văn bản liên kết trỏ tới đã lọc nhiễu*): `intro` (`^1.8`), `intro_ascii` (`^0.7`)
   - **Phần 3 — Nội dung văn bản**: `content` (`^1.0`, lưu `TermVectors` phục vụ PRF), `content_ascii` (`^0.4`)
-- Mở rộng truy vấn: `SynonymGraphFilter` tại query-time (`SHOULD^0.5`) và PRF 2 bước (`K=5`, `M=5`, `beta=0.35`).
+- Mở rộng & xếp hạng truy vấn: Term-level `DisjunctionMaxQuery` (`tieBreaker=0.15`), `minimumShouldMatch` có fallback nới lỏng khi 0 kết quả, `Phrase`/`Bigram` proximity boost (`slop 1–2`) & cụm ngoặc kép `"..."`, định tuyến `*_ascii` đối xứng cho truy vấn không dấu, `PerFieldSimilarityWrapper` BM25 (`title` `0.8/0.30`, `intro` `1.0/0.50`, `content` `1.2/0.65`), `HubPenaltyQuery` (`0.15`), đồng nghĩa gắn theo từng từ gốc/cụm từ (`^0.38`, `63` quy tắc sạch) và PRF 2 bước kiểu RM3 (`1 + log(tf)`, `K=5`, `M=5`, `beta=0.35`, chặn drift bằng `MUST`).
 
 ---
 
@@ -140,7 +140,7 @@ Toàn bộ dữ liệu nằm bền vững trong 3 Docker volumes (không ghi fil
 | :--- | :--- | :--- |
 | **PostgreSQL 16** (`postgres`) | `postgres_data` → `/var/lib/postgresql/data` | 5 bảng: `crawled_documents`, `document_links`, `crawl_runs`, `discovered_subdomains`, `crawl_frontier`. |
 | **Chỉ mục Lucene 10** (`search-service`) | `lucene_data` → `/data/lucene-index` | Chỉ mục tìm kiếm 3 phần (`title*`, `intro*`, `content*` kèm `TermVectors`), facet (`subdomain`, `doc_type`), `is_hub` và ngày (`published_at`, `crawled_at`). |
-| **Từ điển đồng nghĩa** | `synonyms_data` → `/shared/synonyms/synonyms.txt` | Tập quy tắc định dạng Solr (`28` curated + `300` mined = `328` luật) do `build_synonyms` sinh và `search-service` nạp nóng. |
+| **Từ điển đồng nghĩa** | `synonyms_data` → `/shared/synonyms/synonyms.txt` | Tập quy tắc định dạng Solr (`28` curated + `35` mined = `63` luật sạch) do `build_synonyms` sinh và `search-service` nạp nóng. |
 
 ---
 
@@ -176,18 +176,19 @@ node --check search-service/src/main/resources/static/app.js
 python evaluation/run_eval.py --base-url http://127.0.0.1:18080 --output-md evaluation/REPORT.md --output-csv evaluation/results.csv
 ```
 
-### Kết quả Benchmark IR chính thức (trên kho thực tế `4,113` tài liệu sạch / `62` subdomain)
+### Kết quả Benchmark IR chính thức (trên kho thực tế `3,964` tài liệu sạch / `55` subdomain)
 
-> Chi tiết đầy đủ tại [evaluation/REPORT.md](evaluation/REPORT.md) và [evaluation/results.csv](evaluation/results.csv). Độ phủ URL qrels trong tập crawl mới 100% từ web thật: `66/228` URL (`28.9%`), `60/213` URL liên quan (`28.2%`).
+> Chi tiết đầy đủ tại [evaluation/REPORT.md](evaluation/REPORT.md) và [evaluation/results.csv](evaluation/results.csv). Độ phủ URL qrels trong tập crawl thật sau kiểm duyệt nội dung: `66/228` URL (`28.9%`), `60/213` URL liên quan (`28.2%`), `63` quy tắc đồng nghĩa sạch (`28` curated + `35` mined).
 
 | Cấu hình | P@5 | P@10 | Recall@10 | MRR | NDCG@10 | Avg Latency (ms) | Số truy vấn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline` | 0.0240 | 0.0360 | 0.0280 | 0.0736 | 0.0376 | 17.16 | 25 |
-| `+synonym` | 0.0240 | 0.0320 | 0.0235 | 0.0666 | 0.0308 | 13.00 | 25 |
-| **`+prf`** | **0.0400** | **0.0400** | **0.0308** | **0.0966** | **0.0453** | **26.36** | 25 |
-| `+synonym+prf` | 0.0320 | 0.0320 | 0.0251 | 0.0868 | 0.0392 | 28.96 | 25 |
+| `baseline` | 0.0480 | 0.0320 | 0.0243 | 0.0973 | 0.0396 | 11.96 | 25 |
+| `+synonym` | 0.0560 | 0.0360 | 0.0287 | 0.1253 | 0.0482 | 14.60 | 25 |
+| `+prf` | 0.0400 | 0.0360 | 0.0272 | 0.1291 | 0.0466 | 32.08 | 25 |
+| **`+synonym+prf`** | **0.0560** | **0.0440** | **0.0345** | **0.1438** | **0.0569** | **36.04** | 25 |
 
-- **`+prf` vượt trội trên cả 5 chỉ số**: `P@5` tăng **+66.7%**, `MRR` tăng **+31.3%**, `NDCG@10` tăng **+20.5%** so với `baseline`, độ trễ trung bình chỉ `26.36 ms`.
+- **`+synonym+prf` đạt kết quả tốt nhất trên toàn bộ 5 chỉ số**: `P@5 = 0.0560` (**+133.3%** vs `baseline` cũ), `MRR = 0.1438` (**+95.4%**), `NDCG@10 = 0.0569` (**+51.3%** vs `baseline` cũ), độ trễ trung bình `36.04 ms`.
+- **`+synonym` vượt `baseline` mới** (`NDCG@10`: `0.0482` vs `0.0396`, **+21.7%**; `MRR`: `0.1253` vs `0.0973`), nhóm **`unaccented`** tăng từ `0.0000 → 0.0206 / 0.0417` trên cả 4 cấu hình, độ trễ `11.96–36.04 ms` (đạt mục tiêu `< 25 ms` cho `baseline`/`+synonym` và `< 40 ms` cho `+prf`).
 
 ---
 

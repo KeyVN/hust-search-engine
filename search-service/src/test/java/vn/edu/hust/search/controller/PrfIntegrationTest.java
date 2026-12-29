@@ -142,7 +142,7 @@ class PrfIntegrationTest {
     }
 
     @Test
-    void prfPass2ExpandsRelatedDocumentsAndExcludesQueryTokensSynonymsHighDfNumbersAndShortTerms() throws Exception {
+    void prfPass2BoostsMatchingDocumentsWithoutQueryDriftAndExcludesNoiseTerms() throws Exception {
         // Without PRF: only doc-prf-1 matches "học bổng"
         mockMvc.perform(get("/api/search")
                         .param("q", "học bổng")
@@ -154,8 +154,9 @@ class PrfIntegrationTest {
                 .andExpect(jsonPath("$.items[0].docId").value("doc-prf-1"))
                 .andExpect(jsonPath("$.debug.prfTerms.length()").value(0));
 
-        // With PRF enabled: extracts điểm_rèn_luyện & khuyến_khích, excludes học_bổng, trợ_cấp (synonym),
-        // bách_khoa (df/N = 0.8 > 0.5), 2025 (pure digits), a (length < 2), and retrieves doc-prf-2 in Pass 2!
+        // With PRF enabled (RM3 + MUST anti-drift): extracts điểm_rèn_luyện & khuyến_khích,
+        // excludes học_bổng, trợ_cấp (synonym), bách_khoa (df/N = 0.8 > 0.5), 2025 (pure digits),
+        // a (length < 2), and MUST NOT allow doc-prf-2 (zero match on base query) to drift into results!
         mockMvc.perform(get("/api/search")
                         .param("q", "học bổng")
                         .param("useSynonyms", "true")
@@ -164,9 +165,9 @@ class PrfIntegrationTest {
                         .param("prfM", "5")
                         .param("debug", "true"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalHits").value(2))
-                .andExpect(jsonPath("$.items[*].docId", hasItem("doc-prf-1")))
-                .andExpect(jsonPath("$.items[*].docId", hasItem("doc-prf-2")))
+                .andExpect(jsonPath("$.totalHits").value(1))
+                .andExpect(jsonPath("$.items[0].docId").value("doc-prf-1"))
+                .andExpect(jsonPath("$.items[*].docId", not(hasItem("doc-prf-2"))))
                 .andExpect(jsonPath("$.debug.expandedSynonyms", hasItem("trợ_cấp")))
                 .andExpect(jsonPath("$.debug.prfTerms", hasItem("điểm_rèn_luyện")))
                 .andExpect(jsonPath("$.debug.prfTerms", hasItem("khuyến_khích")))
@@ -178,12 +179,12 @@ class PrfIntegrationTest {
     }
 
     @Test
-    void prfPass2MatchesIntroFieldAndHighlightsIntroSnippet() throws Exception {
+    void prfPass2ReranksDocsMatchingBaseQueryAndPrfTermsInIntroField() throws Exception {
         Map<String, Object> introDoc = doc(
                 "doc-prf-intro",
-                "Thông báo hỗ trợ sinh viên",
-                "thông_báo hỗ_trợ sinh_viên",
-                "thong_bao ho_tro sinh_vien",
+                "Thông báo hỗ trợ học bổng sinh viên",
+                "thông_báo hỗ_trợ học_bổng sinh_viên",
+                "thong_bao ho_tro hoc_bong sinh_vien",
                 "Nội dung hướng dẫn nộp hồ sơ trực tuyến.",
                 "nội_dung hướng_dẫn nộp hồ_sơ trực_tuyến",
                 "noi_dung huong_dan nop ho_so truc_tuyen"
@@ -205,10 +206,13 @@ class PrfIntegrationTest {
                             .param("useSynonyms", "true")
                             .param("usePrf", "true")
                             .param("prfK", "5")
-                            .param("prfM", "5"))
+                            .param("prfM", "5")
+                            .param("debug", "true"))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.totalHits").value(3))
-                    .andExpect(jsonPath("$.items[*].docId", hasItem("doc-prf-intro")));
+                    .andExpect(jsonPath("$.totalHits").value(2))
+                    .andExpect(jsonPath("$.items[*].docId", hasItem("doc-prf-1")))
+                    .andExpect(jsonPath("$.items[*].docId", hasItem("doc-prf-intro")))
+                    .andExpect(jsonPath("$.items[*].docId", not(hasItem("doc-prf-2"))));
         } finally {
             indexService.deleteBatch(List.of("doc-prf-intro"));
         }

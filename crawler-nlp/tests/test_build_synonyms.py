@@ -6,9 +6,13 @@ import pytest
 
 from crawler_nlp.build_synonyms import (
     DEFAULT_RULES_PATH,
+    classify_lexical_relation,
+    compute_proper_noun_ratios,
     generate_synonyms_file,
+    is_valid_synonym_token,
     load_curated_rules,
     mine_gensim_synonyms,
+    split_segmented_into_sentences,
     validate_solr_synonym_line,
     validate_solr_synonym_lines,
 )
@@ -86,3 +90,77 @@ def test_gensim_word2vec_and_fasttext_pipeline_generates_valid_synonyms_file(
 
     written_lines = output_file.read_text(encoding="utf-8").splitlines()
     assert validate_solr_synonym_lines(written_lines) == stats["total_rules"]
+
+
+def test_split_segmented_into_sentences_preserves_titles_and_splits_boundaries() -> None:
+    raw = (
+        "PGS. Nguyễn Văn A công bố đề tài mới. "
+        "Sinh viên Bách khoa nhận học bổng khuyến khích! "
+        "Xem thêm thông tin tại trang đào tạo."
+    )
+    seg = (
+        "pgs nguyễn văn a công_bố đề_tài mới "
+        "sinh_viên bách_khoa nhận học_bổng khuyến_khích "
+        "xem thêm thông_tin tại trang đào_tạo"
+    )
+    sents = split_segmented_into_sentences(raw, seg)
+    assert len(sents) == 3
+    assert "công_bố" in sents[0]
+    assert "học_bổng" in sents[1]
+    assert "đào_tạo" in sents[2]
+
+
+@pytest.mark.parametrize(
+    "noisy_token",
+    [
+        "the",
+        "is",
+        "https",
+        "www",
+        "edu",
+        "ph1131",
+        "em7361",
+        "k68",
+        "ngành1",
+        "nguyễn",
+        "ab",
+    ],
+)
+def test_is_valid_synonym_token_rejects_noise_codes_urls_and_names(noisy_token: str) -> None:
+    assert not is_valid_synonym_token(noisy_token)
+
+
+def test_is_valid_synonym_token_accepts_clean_vietnamese_compounds() -> None:
+    assert is_valid_synonym_token("học_bổng", require_vietnamese=True)
+    assert is_valid_synonym_token("tuyển_sinh", require_vietnamese=True)
+    assert not is_valid_synonym_token("education", require_vietnamese=True)
+
+
+def test_classify_lexical_relation_and_proper_noun_filtering() -> None:
+    assert classify_lexical_relation("kỹ_năng", "kĩ_năng") == "orthographic"
+    assert classify_lexical_relation("phá_hủy", "phá_huỷ") == "orthographic"
+    assert classify_lexical_relation("liệt_sỹ", "liệt_sĩ") == "orthographic"
+    assert classify_lexical_relation("vĩ_mô", "vi_mô") is None
+
+    assert classify_lexical_relation("tận_tâm", "tận_tình") == "shared_syllable"
+    assert classify_lexical_relation("lắp_ráp", "lắp_đặt") == "shared_syllable"
+    assert classify_lexical_relation("chất_thải", "rác_thải") == "shared_syllable"
+
+    # Reject antonyms, co-hyponyms, unrelated terms, and cross-position overlap
+    assert classify_lexical_relation("dân_sự", "hình_sự") is None
+    assert classify_lexical_relation("con_trai", "con_gái") is None
+    assert classify_lexical_relation("cầu_lông", "bóng_bàn") is None
+    assert classify_lexical_relation("đúng_đắn", "thù_địch") is None
+    assert classify_lexical_relation("hấp_phụ", "phụ_gia") is None
+    assert classify_lexical_relation("xi_măng", "thủy_điện") is None
+    assert classify_lexical_relation("nhiệt_độ", "ma_sát") is None
+    assert classify_lexical_relation("bao_giờ", "cha_mẹ") is None
+
+    raw_docs = [
+        "Hội nghị tại Quảng Trị có ông Hồng Quân tham dự. Hôm sau Hồng Quân tới Quảng Trị. "
+        "Nhiều sinh viên từ Quảng Trị. Đề tài của Hồng Quân ở Quảng Trị. "
+        "Ông Hồng Quân làm việc tại Quảng Trị. Trường chào đón ông Hồng Quân."
+    ]
+    ratios = compute_proper_noun_ratios(raw_docs)
+    assert ratios["quảng"] >= 0.8
+    assert ratios["quân"] >= 0.8

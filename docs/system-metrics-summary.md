@@ -17,9 +17,18 @@
 | --- | --- |
 | Hạ tầng & dịch vụ | **4 container** Docker (Java 21/Spring Boot 3.4/Lucene 10.1.0, Python 3.12/Scrapy/Playwright/PyVi/Gensim, PostgreSQL 16, Tika 3.4.0) · **3 volume** · cổng LAN `:18080` |
 | Hiệu năng Crawler | **132,6 phút** (4 chặng) · **4 worker** + **6 luồng** Tika · tốc độ `+534..+589` tài liệu/chặng · RAM **269,2 MiB** (`< 300 MiB`) |
-| NLP & Xếp hạng BM25 | Tách từ PyVi (`/tokenize` timeout `500 ms`) · trọng số có dấu/không dấu: `title` `3.0/1.2`, `intro` `1.8/0.7`, `content` `1.0/0.4` + `is_hub` demotion |
-| Mở rộng truy vấn | **328** luật đồng nghĩa (`28` thủ công + `300` Gensim train lại trên **3.964** bài `APPROVED`, nạp nóng) · PRF 2 bước (`K=5`, `M=5`, `beta=0.35`) |
-| Tốc độ & Đánh giá IR (`25` truy vấn) | **`+prf` tốt nhất**: `P@5 = 0.0400` (`+66,7%`), `MRR = 0.0966` (`+31,3%`), `NDCG@10 = 0.0453` (`+20,5%`) · `+synonym` tăng `P@5` lên `0.0320` (`MRR = 0.0703`) · độ trễ `21,28–57,04 ms` |
+| NLP & Xếp hạng BM25 | Tách từ PyVi (`/tokenize` timeout `500 ms`) · `PerFieldSimilarityWrapper` BM25 (`title` `0.8/0.30`, `intro` `1.0/0.50`, `content` `1.2/0.65`) · Term-level `DisjunctionMaxQuery` + `minimumShouldMatch` fallback · Phrase/Bigram & `"..."` exact boost · định tuyến `*_ascii` đối xứng cho truy vấn không dấu · `HubPenaltyQuery` (`0.15`) |
+| Mở rộng truy vấn | **63** luật đồng nghĩa sạch (`28` thủ công + `35` Gensim lọc nhiễu trên **3.964** bài `APPROVED`, nạp nóng, gắn theo từng từ gốc `^0.38`) · PRF 2 bước kiểu RM3 (`1 + log(tf)`, `K=5`, `M=5`, `beta=0.35`, chặn drift bằng `MUST`) |
+| Tốc độ & Đánh giá IR (`25` truy vấn) | **`+synonym+prf` tốt nhất**: `P@5 = 0.0560`, `MRR = 0.1438`, `NDCG@10 = 0.0569` · `+synonym` vượt `baseline` (`0.0482` vs `0.0396`, **+21,7%**) · `unaccented` tăng `0.0000 → 0.0206 / 0.0417` ở cả 4 cấu hình · độ trễ **`11,96–36,04 ms`** |
+
+### Kết quả Benchmark IR 4 cấu hình (`evaluation/results.csv`)
+
+| Cấu hình | P@5 | P@10 | Recall@10 | MRR | NDCG@10 | Avg Latency (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline` | 0.0480 | 0.0320 | 0.0243 | 0.0973 | 0.0396 | 11.96 |
+| `+synonym` | 0.0560 | 0.0360 | 0.0287 | 0.1253 | 0.0482 | 14.60 |
+| `+prf` | 0.0400 | 0.0360 | 0.0272 | 0.1291 | 0.0466 | 32.08 |
+| **`+synonym+prf`** | **0.0560** | **0.0440** | **0.0345** | **0.1438** | **0.0569** | **36.04** |
 
 ## 3. Kết quả Kiểm duyệt Nội dung (Content Moderation Gate)
 
