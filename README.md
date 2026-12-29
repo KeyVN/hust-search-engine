@@ -26,7 +26,7 @@ Hệ thống vận hành gồm 4 dịch vụ Docker Compose:
   - **Phần 1 — Tiêu đề**: `title` (`^3.0`), `title_ascii` (`^1.2`)
   - **Phần 2 — Nội dung giới thiệu** (*meta description/sapo + văn bản liên kết trỏ tới đã lọc nhiễu*): `intro` (`^1.8`), `intro_ascii` (`^0.7`)
   - **Phần 3 — Nội dung văn bản**: `content` (`^1.0`, lưu `TermVectors` phục vụ PRF), `content_ascii` (`^0.4`)
-- Mở rộng & xếp hạng truy vấn: Term-level `DisjunctionMaxQuery` (`tieBreaker=0.15`), `minimumShouldMatch` có fallback nới lỏng khi 0 kết quả, `Phrase`/`Bigram` proximity boost (`slop 1–2`) & cụm ngoặc kép `"..."`, định tuyến `*_ascii` đối xứng cho truy vấn không dấu, `PerFieldSimilarityWrapper` BM25 (`title` `0.8/0.30`, `intro` `1.0/0.50`, `content` `1.2/0.65`), `HubPenaltyQuery` (`0.15`), đồng nghĩa gắn theo từng từ gốc/cụm từ (`^0.38`, `63` quy tắc sạch) và PRF 2 bước kiểu RM3 (`1 + log(tf)`, `K=5`, `M=5`, `beta=0.35`, chặn drift bằng `MUST`).
+- Mở rộng & xếp hạng truy vấn: Term-level `DisjunctionMaxQuery` (`tieBreaker=0.15`), `minimumShouldMatch` có fallback nới lỏng khi 0 kết quả, `Phrase`/`Bigram` proximity boost (`slop 1–2`) & cụm ngoặc kép `"..."`, định tuyến `*_ascii` đối xứng cho truy vấn không dấu, `PerFieldSimilarityWrapper` BM25 (`title` `0.8/0.30`, `intro` `1.0/0.50`, `content` `1.2/0.65`), `HubPenaltyQuery` (`0.15`), đồng nghĩa gắn theo từng từ gốc/cụm từ (`^0.38`, `69` quy tắc sạch) và PRF 2 bước kiểu RM3 (`1 + log(tf)`, `K=5`, `M=5`, `beta=0.35`, chặn drift bằng `MUST`).
 
 ---
 
@@ -37,11 +37,11 @@ Hệ thống vận hành gồm 4 dịch vụ Docker Compose:
 ├── crawler-nlp/                 # Dịch vụ Python: discovery, sitemap, frontier, parallel crawler, Tika, PyVi /tokenize, Gensim
 ├── search-service/              # Dịch vụ Java 21 + Spring Boot + Lucene 10.1.0 + Web UI (src/main/resources/static/)
 ├── infra/postgres/init/         # Schema khởi tạo 5 bảng PostgreSQL (01-schema.sql)
-├── evaluation/                  # Bộ đánh giá IR (25 truy vấn, qrels.json, metrics.py, run_eval.py, REPORT.md, results.csv)
+├── evaluation/                  # Bộ đánh giá IR (25 truy vấn, qrels.json cũ, qrels_live.json TREC Pooling 100%, REPORT*.md, results*.csv)
 ├── docs/
 │   ├── adr/                     # Hồ sơ Quyết định Kiến trúc (ADR-0001, ADR-0002)
 │   ├── diagrams/                # 3 sơ đồ kiến trúc & triển khai tương tác (Archify standalone HTML)
-│   ├── crawl-data-report.md     # Báo cáo thống kê dữ liệu thu thập thật (4,113 docs / 62 subdomain)
+│   ├── crawl-data-report.md     # Báo cáo thống kê dữ liệu thu thập thật (5,087 docs sạch / 56 subdomain)
 │   ├── presentation-outline.md  # Dàn ý 12 slide thuyết trình bảo vệ đồ án
 │   └── demo-script.md           # Kịch bản demo 6 truy vấn sống & hướng dẫn chia sẻ mạng LAN
 ├── docker-compose.yml           # Điều phối 4 dịch vụ và 3 Docker volumes
@@ -140,7 +140,7 @@ Toàn bộ dữ liệu nằm bền vững trong 3 Docker volumes (không ghi fil
 | :--- | :--- | :--- |
 | **PostgreSQL 16** (`postgres`) | `postgres_data` → `/var/lib/postgresql/data` | 5 bảng: `crawled_documents`, `document_links`, `crawl_runs`, `discovered_subdomains`, `crawl_frontier`. |
 | **Chỉ mục Lucene 10** (`search-service`) | `lucene_data` → `/data/lucene-index` | Chỉ mục tìm kiếm 3 phần (`title*`, `intro*`, `content*` kèm `TermVectors`), facet (`subdomain`, `doc_type`), `is_hub` và ngày (`published_at`, `crawled_at`). |
-| **Từ điển đồng nghĩa** | `synonyms_data` → `/shared/synonyms/synonyms.txt` | Tập quy tắc định dạng Solr (`28` curated + `35` mined = `63` luật sạch) do `build_synonyms` sinh và `search-service` nạp nóng. |
+| **Từ điển đồng nghĩa** | `synonyms_data` → `/shared/synonyms/synonyms.txt` | Tập quy tắc định dạng Solr (`28` curated + `41` mined = `69` luật sạch) do `build_synonyms` sinh và `search-service` nạp nóng. |
 
 ---
 
@@ -176,27 +176,41 @@ node --check search-service/src/main/resources/static/app.js
 python evaluation/run_eval.py --base-url http://127.0.0.1:18080 --output-md evaluation/REPORT.md --output-csv evaluation/results.csv
 ```
 
-### Kết quả Benchmark IR chính thức (trên kho thực tế `3,964` tài liệu sạch / `55` subdomain)
+### Kết quả Benchmark IR chính thức (trên kho thực tế `5.087` tài liệu sạch / `56` subdomain / `69` luật đồng nghĩa)
 
-> Chi tiết đầy đủ tại [evaluation/REPORT.md](evaluation/REPORT.md) và [evaluation/results.csv](evaluation/results.csv). Độ phủ URL qrels trong tập crawl thật sau kiểm duyệt nội dung: `66/228` URL (`28.9%`), `60/213` URL liên quan (`28.2%`), `63` quy tắc đồng nghĩa sạch (`28` curated + `35` mined).
+#### 1. Bộ nhãn chuẩn mới `evaluation/qrels_live.json` — TREC Blind Pooling (độ phủ **100%**)
+
+> Chi tiết đầy đủ tại [evaluation/REPORT_LIVE.md](evaluation/REPORT_LIVE.md) và [evaluation/results_live.csv](evaluation/results_live.csv). Pool mù gồm **603** cặp `(query_id, url)` (hợp Top-15 × 4 cấu hình + 5 ứng viên trực tiếp PostgreSQL/truy vấn; `231` nhãn `2`, `222` nhãn `1`, `150` nhãn `0`; `0` URL chưa chấm trong Top-10).
 
 | Cấu hình | P@5 | P@10 | Recall@10 | MRR | NDCG@10 | Avg Latency (ms) | Số truy vấn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline` | 0.0480 | 0.0320 | 0.0243 | 0.0973 | 0.0396 | 11.96 | 25 |
-| `+synonym` | 0.0560 | 0.0360 | 0.0287 | 0.1253 | 0.0482 | 14.60 | 25 |
-| `+prf` | 0.0400 | 0.0360 | 0.0272 | 0.1291 | 0.0466 | 32.08 | 25 |
-| **`+synonym+prf`** | **0.0560** | **0.0440** | **0.0345** | **0.1438** | **0.0569** | **36.04** | 25 |
+| `baseline` | 0.7760 | 0.7920 | 0.4702 | 0.8713 | 0.6596 | 13.92 | 25 |
+| **`+synonym`** | **0.8160** | **0.8240** | **0.4836** | 0.8747 | **0.6881** | **16.56** | 25 |
+| `+prf` | 0.7760 | 0.7800 | 0.4643 | 0.8693 | 0.6389 | 36.08 | 25 |
+| **`+synonym+prf`** | **0.8160** | 0.8160 | 0.4796 | **0.8780** | 0.6723 | 45.08 | 25 |
 
-- **`+synonym+prf` đạt kết quả tốt nhất trên toàn bộ 5 chỉ số**: `P@5 = 0.0560` (**+133.3%** vs `baseline` cũ), `MRR = 0.1438` (**+95.4%**), `NDCG@10 = 0.0569` (**+51.3%** vs `baseline` cũ), độ trễ trung bình `36.04 ms`.
-- **`+synonym` vượt `baseline` mới** (`NDCG@10`: `0.0482` vs `0.0396`, **+21.7%**; `MRR`: `0.1253` vs `0.0973`), nhóm **`unaccented`** tăng từ `0.0000 → 0.0206 / 0.0417` trên cả 4 cấu hình, độ trễ `11.96–36.04 ms` (đạt mục tiêu `< 25 ms` cho `baseline`/`+synonym` và `< 40 ms` cho `+prf`).
+- **`+synonym`** dẫn đầu `P@5` (`0.8160`), `P@10` (`0.8240`), `Recall@10` (`0.4836`) và `NDCG@10` (`0.6881`, **+4,3%** vs `baseline` `0.6596`) với độ trễ **`16,56 ms`**; riêng nhóm `abbreviation` tăng **`0.4045 → 0.5109`** (**+26,3%**).
+- **`+synonym+prf`** dẫn đầu `MRR` (`0.8780`), đồng hạng `P@5` (`0.8160`) và tăng nhóm `unaccented` lên **`0.8093 / 0.9167`** (**+4,9%** vs `baseline`); nhóm `specialized` đạt **`MRR = 1.0000`** ở cả 4 cấu hình.
+
+#### 2. Bộ nhãn cố định cũ `evaluation/qrels.json` (độ phủ `28,2%` — so chiếu lịch sử)
+
+> Chi tiết tại [evaluation/REPORT.md](evaluation/REPORT.md) và [evaluation/results.csv](evaluation/results.csv). Độ phủ URL qrels trong kho `5.087` tài liệu: `66/228` URL duy nhất (`28,9%`), `60/213` URL liên quan (`28,2%`), `112/396` cặp `(q, url)` (`28,3%`).
+
+| Cấu hình | P@5 | P@10 | Recall@10 | MRR | NDCG@10 | Avg Latency (ms) | Số truy vấn |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline` | 0.0320 | 0.0280 | 0.0214 | 0.0900 | 0.0354 | 13.88 | 25 |
+| `+synonym` | 0.0320 | 0.0320 | 0.0243 | 0.1167 | 0.0424 | 17.48 | 25 |
+| `+prf` | 0.0320 | 0.0280 | 0.0214 | 0.1140 | 0.0390 | 43.04 | 25 |
+| **`+synonym+prf`** | **0.0400** | **0.0320** | **0.0259** | **0.1267** | **0.0458** | **49.68** | 25 |
 
 ---
 
 ## 8. Bộ hồ sơ bảo vệ & Tài liệu tham chiếu
 
-- [docs/crawl-data-report.md](docs/crawl-data-report.md) — Báo cáo thống kê đầy đủ dữ liệu thu thập thật trong 2 giờ (`4,113` docs, `62` subdomain, `336` PDF, `94,338` links).
+- [docs/crawl-data-report.md](docs/crawl-data-report.md) — Báo cáo thống kê đầy đủ dữ liệu thu thập thật (`5.087` docs sạch, `56` subdomain, `426` PDF, `119.806` liên kết sạch, `181` tài liệu xấu bị chặn).
+- [docs/system-metrics-summary.md](docs/system-metrics-summary.md) — Bảng tổng hợp số liệu dữ liệu, kiểm duyệt và benchmark IR (`qrels_live.json` + `qrels.json`).
 - [docs/presentation-outline.md](docs/presentation-outline.md) — Dàn ý 12 slide thuyết trình trọn vẹn cho hệ thống Crawler/NLP và Search/IR.
 - [docs/demo-script.md](docs/demo-script.md) — Kịch bản demo 6 truy vấn sống và hướng dẫn mở Windows Firewall chia sẻ mạng LAN.
-- [evaluation/REPORT.md](evaluation/REPORT.md) — Báo cáo đánh giá IR 4 chế độ kèm phân tích độ phủ qrels.
+- [evaluation/REPORT_LIVE.md](evaluation/REPORT_LIVE.md) & [evaluation/REPORT.md](evaluation/REPORT.md) — Báo cáo đánh giá IR trên bộ TREC Blind Pooling (`100%` độ phủ) và tập lịch sử `qrels.json`.
 - [AGENTS.md](AGENTS.md) & [GLOSSARY.md](GLOSSARY.md) — Quy chuẩn dự án và bảng thuật ngữ miền.
 - [docs/adr/0001-hybrid-lucene10-pyvi-architecture.md](docs/adr/0001-hybrid-lucene10-pyvi-architecture.md) & [docs/adr/0002-service-contracts-postgres-and-prf.md](docs/adr/0002-service-contracts-postgres-and-prf.md) — Hồ sơ Quyết định Kiến trúc.
