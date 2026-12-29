@@ -7,9 +7,8 @@ import java.util.Map;
 
 /**
  * Response payload for GET /api/search.
- * Note: totalHits reflects Lucene 10 TopDocs.totalHits.value(), which is exact up to Lucene's
- * default totalHitsThreshold (1000) and a lower-bound estimate when the relation is
- * GREATER_THAN_OR_EQUAL_TO above that threshold.
+ * totalHits is an exact match count (Lucene 10 TopScoreDocCollectorManager with totalHitsThreshold
+ * set to Integer.MAX_VALUE).
  */
 public record SearchResponse(
         long totalHits,

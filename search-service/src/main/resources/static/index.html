@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Hoa tiêu search — Cổng tra cứu học thuật Đại học Bách khoa Hà Nội</title>
-  <meta name="description" content="Cổng tìm kiếm văn bản, thông báo và học liệu chuyên biệt cho Đại học Bách khoa Hà Nội (*.hust.edu.vn).">
+  <title>Hoa tiêu search — Cổng tra cứu thông tin Đại học Bách khoa Hà Nội</title>
+  <meta name="description" content="Cổng tra cứu thông tin, thông báo, văn bản và tài liệu trên toàn bộ hệ thống tên miền Đại học Bách khoa Hà Nội (*.hust.edu.vn).">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -130,11 +130,14 @@
 
         <!-- Subdomain Filter -->
         <div class="filter-group">
-          <label class="filter-label" for="filter-subdomain">Đơn vị / Tên miền</label>
+          <div class="filter-label-row">
+            <label class="filter-label" for="filter-subdomain">Đơn vị / Tên miền</label>
+            <span class="filter-count-hint" id="subdomain-count-hint" hidden></span>
+          </div>
           <select id="filter-subdomain" class="form-select">
             <option value="">Tất cả cổng thông tin HUST</option>
           </select>
-          <ul class="facet-list" id="subdomain-facet-list" aria-label="Các tên miền phổ biến"></ul>
+          <ul class="facet-list" id="subdomain-facet-list" aria-label="Danh sách đơn vị và tên miền"></ul>
         </div>
 
         <!-- Document Type Filter -->
@@ -230,11 +233,12 @@
       <!-- Welcome / Initial State -->
       <section class="state-card welcome-state" id="welcome-state">
         <div class="welcome-head">
-          <span class="welcome-kicker">Cổng tra cứu học thuật nội bộ</span>
-          <h2>Tra cứu văn bản và học liệu Đại học Bách khoa Hà Nội</h2>
+          <span class="welcome-kicker">Cổng tra cứu thông tin nội bộ</span>
+          <h2>Tra cứu thông tin Đại học Bách khoa Hà Nội</h2>
           <p class="welcome-lead">
-            Tìm kiếm thông báo, quy chế đào tạo, lịch thi, học bổng và tài liệu chính thức trên toàn bộ hệ thống tên miền <code>*.hust.edu.vn</code> — hỗ trợ cả tiếng Việt có dấu và không dấu.
+            Tìm kiếm tin tức, thông báo, tuyển sinh, học bổng, quy chế và tài liệu công khai trên hệ thống <span class="nowrap">tên miền <code>*.hust.edu.vn</code></span>, hỗ trợ tiếng Việt có dấu và không dấu.
           </p>
+          <p class="welcome-stats" id="welcome-stats" hidden></p>
         </div>
 
         <div class="feature-highlights">
@@ -242,8 +246,8 @@
             <svg class="feature-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"></path>
             </svg>
-            <strong>Hiểu tiếng Việt học thuật</strong>
-            <span>Nhận diện chính xác cụm từ chuyên ngành và tra cứu linh hoạt ngay cả khi gõ không dấu.</span>
+            <strong>Hiểu tiếng Việt tự nhiên</strong>
+            <span>Tách từ ghép tiếng Việt chính xác và hỗ trợ tra cứu linh hoạt ngay cả khi gõ không dấu.</span>
           </div>
           <div class="feature-item">
             <svg class="feature-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -251,7 +255,7 @@
               <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
             </svg>
             <strong>Từ đồng nghĩa Bách khoa</strong>
-            <span>Tự động liên kết từ viết tắt quen thuộc như CNTT, BKHN, học bổng hay đồ án tốt nghiệp.</span>
+            <span>Tự động liên kết từ viết tắt và cụm từ tương đương quen thuộc như CNTT, BKHN, SV, TSA, KKHT hay ĐATN.</span>
           </div>
           <div class="feature-item">
             <svg class="feature-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -266,7 +270,7 @@
               <line x1="18" y1="16" x2="22" y2="16"></line>
             </svg>
             <strong>Đối chiếu thực nghiệm IR</strong>
-            <span>Chuyển nhanh giữa các chế độ xếp hạng ở cột trái và mở Query Debug để kiểm chứng từng bước.</span>
+            <span>Chuyển nhanh giữa các chế độ xếp hạng ở cột trái và mở Query Debug trên trang kết quả để xem chi tiết truy vấn.</span>
           </div>
         </div>
       </section>
@@ -316,7 +320,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>Hoa tiêu search — Cổng tra cứu học thuật Đại học Bách khoa Hà Nội</span>
+      <span>Hoa tiêu search — Cổng tra cứu thông tin Đại học Bách khoa Hà Nội</span>
       <span class="footer-hint">Phạm vi chỉ mục: <code>*.hust.edu.vn</code> · Nhấn <kbd class="footer-kbd">/</kbd> để tìm nhanh</span>
     </div>
   </footer>

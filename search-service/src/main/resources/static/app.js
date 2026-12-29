@@ -43,6 +43,8 @@
 
   let state = { ...DEFAULT_STATE };
   let facetsData = { subdomains: [], docTypes: [] };
+  let globalCorpusStats = null;
+  let facetsRequestSeq = 0;
   let activeAbortController = null;
   let lastResponse = null;
 
@@ -73,6 +75,7 @@
 
     clearFiltersBtn: document.getElementById('clear-filters-btn'),
     filterSubdomain: document.getElementById('filter-subdomain'),
+    subdomainCountHint: document.getElementById('subdomain-count-hint'),
     subdomainFacetList: document.getElementById('subdomain-facet-list'),
     doctypeFacetList: document.getElementById('doctype-facet-list'),
     filterFromDate: document.getElementById('filter-from-date'),
@@ -95,6 +98,7 @@
     debugFieldBoosts: document.getElementById('debug-field-boosts'),
 
     welcomeState: document.getElementById('welcome-state'),
+    welcomeStats: document.getElementById('welcome-stats'),
     loadingState: document.getElementById('loading-state'),
     errorState: document.getElementById('error-state'),
     errorMessage: document.getElementById('error-message'),
@@ -389,19 +393,46 @@
 
   // --- API Calls ---
 
-  async function fetchFacets() {
+  function buildFacetsApiUrl() {
+    const params = new URLSearchParams();
+    if (state.q) params.set('q', state.q);
+    if (state.subdomain) params.set('subdomain', state.subdomain);
+    if (state.docType) params.set('docType', state.docType);
+    if (state.fromDate) params.set('fromDate', state.fromDate);
+    if (state.toDate) params.set('toDate', state.toDate);
+    params.set('useSynonyms', String(state.useSynonyms));
+    return `/api/facets?${params.toString()}`;
+  }
+
+  async function fetchFacets({ filtered = false, signal } = {}) {
+    const reqId = ++facetsRequestSeq;
+    const url = filtered ? buildFacetsApiUrl() : '/api/facets';
     try {
-      const res = await fetch('/api/facets', { headers: { Accept: 'application/json' } });
+      const res = await fetch(url, { headers: { Accept: 'application/json' }, signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (reqId !== facetsRequestSeq) return;
 
-      facetsData = {
-        subdomains: normalizeFacetEntries(data.subdomains),
-        docTypes: normalizeFacetEntries(data.docTypes)
-      };
+      const subdomains = normalizeFacetEntries(data.subdomains);
+      const docTypes = normalizeFacetEntries(data.docTypes);
+
+      if (!filtered) {
+        const totalDocs = docTypes.reduce((sum, item) => sum + item.count, 0)
+          || subdomains.reduce((sum, item) => sum + item.count, 0);
+        globalCorpusStats = {
+          totalDocs,
+          subdomainCount: subdomains.length
+        };
+      }
+
+      facetsData = { subdomains, docTypes };
       renderFacets();
-    } catch (_) {
-      setStatusMessage(el.doctypeFacetList, 'muted-text', 'Chưa tải được danh sách bộ lọc');
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (reqId !== facetsRequestSeq) return;
+      if (!filtered) {
+        setStatusMessage(el.doctypeFacetList, 'muted-text', 'Chưa tải được danh sách bộ lọc');
+      }
     }
   }
 
@@ -427,8 +458,13 @@
     syncUrlFromState(!pushHistory);
 
     if (!state.q && !hasActiveFilters()) {
+      if (activeAbortController) {
+        activeAbortController.abort();
+        activeAbortController = null;
+      }
       lastResponse = null;
       showViewState('welcome');
+      fetchFacets({ filtered: false });
       return;
     }
 
@@ -438,6 +474,7 @@
     activeAbortController = new AbortController();
 
     showViewState('loading');
+    fetchFacets({ filtered: true, signal: activeAbortController.signal });
 
     try {
       const res = await fetch(buildSearchApiUrl(), {
@@ -487,12 +524,41 @@
   }
 
   function renderFacets() {
+    const subdomainTotalDocs = facetsData.subdomains.reduce((sum, item) => sum + item.count, 0);
+    const subdomainCount = facetsData.subdomains.length;
+
+    if (el.subdomainCountHint) {
+      if (subdomainCount > 0) {
+        el.subdomainCountHint.textContent = `${formatNumber(subdomainCount)} cổng`;
+        el.subdomainCountHint.hidden = false;
+      } else {
+        el.subdomainCountHint.textContent = '';
+        el.subdomainCountHint.hidden = true;
+      }
+    }
+
+    if (el.welcomeStats) {
+      el.welcomeStats.textContent = '';
+      if (globalCorpusStats && globalCorpusStats.totalDocs > 0 && globalCorpusStats.subdomainCount > 0) {
+        const strongDocs = document.createElement('strong');
+        strongDocs.textContent = formatNumber(globalCorpusStats.totalDocs);
+        const strongSubdomains = document.createElement('strong');
+        strongSubdomains.textContent = formatNumber(globalCorpusStats.subdomainCount);
+        el.welcomeStats.append('Đang lập chỉ mục ', strongDocs, ' tài liệu từ ', strongSubdomains, ' cổng thông tin Bách khoa.');
+        el.welcomeStats.hidden = false;
+      } else {
+        el.welcomeStats.hidden = true;
+      }
+    }
+
     // Subdomain <select>
     const prevValue = state.subdomain;
     el.filterSubdomain.textContent = '';
     const defaultOpt = document.createElement('option');
     defaultOpt.value = '';
-    defaultOpt.textContent = 'Tất cả cổng thông tin HUST';
+    defaultOpt.textContent = subdomainTotalDocs > 0
+      ? `Tất cả cổng thông tin HUST (${formatNumber(subdomainTotalDocs)})`
+      : 'Tất cả cổng thông tin HUST';
     el.filterSubdomain.appendChild(defaultOpt);
 
     facetsData.subdomains.forEach(({ value, count }) => {
@@ -505,47 +571,59 @@
     if (prevValue && !facetsData.subdomains.some((s) => s.value === prevValue)) {
       const customOpt = document.createElement('option');
       customOpt.value = prevValue;
-      customOpt.textContent = prevValue;
+      customOpt.textContent = `${prevValue} (0)`;
       el.filterSubdomain.appendChild(customOpt);
     }
     el.filterSubdomain.value = prevValue;
 
-    // Top subdomains clickable list
+    // Subdomains clickable list (all subdomains inside scrollable container)
     el.subdomainFacetList.textContent = '';
-    facetsData.subdomains.slice(0, 8).forEach(({ value, count }) => {
-      const li = document.createElement('li');
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'facet-item-btn';
-      btn.dataset.subdomain = value;
-      btn.title = value;
+    const displayedSubdomains = prevValue && !facetsData.subdomains.some((s) => s.value === prevValue)
+      ? [{ value: prevValue, count: 0 }, ...facetsData.subdomains]
+      : facetsData.subdomains;
 
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'facet-name';
-      nameSpan.textContent = value;
+    if (displayedSubdomains.length === 0) {
+      setStatusMessage(el.subdomainFacetList, 'muted-text', 'Không có đơn vị phù hợp');
+    } else {
+      displayedSubdomains.forEach(({ value, count }) => {
+        const li = document.createElement('li');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'facet-item-btn';
+        btn.dataset.subdomain = value;
+        btn.title = value;
 
-      const countSpan = document.createElement('span');
-      countSpan.className = 'facet-count';
-      countSpan.textContent = formatNumber(count);
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'facet-name';
+        nameSpan.textContent = value;
 
-      btn.appendChild(nameSpan);
-      btn.appendChild(countSpan);
-      btn.addEventListener('click', () => {
-        state.subdomain = state.subdomain === value ? '' : value;
-        state.page = 0;
-        executeSearch();
+        const countSpan = document.createElement('span');
+        countSpan.className = 'facet-count';
+        countSpan.textContent = formatNumber(count);
+
+        btn.appendChild(nameSpan);
+        btn.appendChild(countSpan);
+        btn.addEventListener('click', () => {
+          state.subdomain = state.subdomain === value ? '' : value;
+          state.page = 0;
+          executeSearch();
+        });
+
+        li.appendChild(btn);
+        el.subdomainFacetList.appendChild(li);
       });
-
-      li.appendChild(btn);
-      el.subdomainFacetList.appendChild(li);
-    });
+    }
 
     // DocType chips
     el.doctypeFacetList.textContent = '';
-    if (facetsData.docTypes.length === 0) {
-      setStatusMessage(el.doctypeFacetList, 'muted-text', 'Chưa có dữ liệu định dạng tệp');
+    const displayedDocTypes = state.docType && !facetsData.docTypes.some((d) => d.value === state.docType)
+      ? [...facetsData.docTypes, { value: state.docType, count: 0 }]
+      : facetsData.docTypes;
+
+    if (displayedDocTypes.length === 0) {
+      setStatusMessage(el.doctypeFacetList, 'muted-text', 'Không có định dạng phù hợp');
     } else {
-      facetsData.docTypes.forEach(({ value, count }) => {
+      displayedDocTypes.forEach(({ value, count }) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'doctype-chip';
@@ -1324,11 +1402,11 @@
     state = readStateFromUrl();
     bindEvents();
     syncControlsFromState();
-    fetchFacets();
 
     if (state.q || hasActiveFilters()) {
       executeSearch({ pushHistory: false });
     } else {
+      fetchFacets({ filtered: false });
       showViewState('welcome');
     }
   }

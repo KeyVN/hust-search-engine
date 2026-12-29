@@ -664,6 +664,25 @@ code {
   margin-bottom: 0;
 }
 
+.filter-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.filter-label-row .filter-label {
+  margin-bottom: 0;
+}
+
+.filter-count-hint {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .filter-label {
   display: block;
   font-size: 0.82rem;
@@ -1416,6 +1435,22 @@ code {
 
 .welcome-lead {
   margin-bottom: 0;
+}
+
+.nowrap {
+  white-space: nowrap;
+}
+
+.welcome-stats {
+  margin: 12px 0 0;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+.welcome-stats strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .feature-highlights {

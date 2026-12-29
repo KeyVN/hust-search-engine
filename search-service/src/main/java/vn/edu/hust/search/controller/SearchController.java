@@ -48,8 +48,15 @@ public class SearchController {
     }
 
     @GetMapping("/facets")
-    public FacetsResponse facets() {
-        return searchService.getFacets();
+    public FacetsResponse facets(
+            @RequestParam(name = "q", defaultValue = "") String q,
+            @RequestParam(name = "subdomain", required = false) String subdomain,
+            @RequestParam(name = "docType", required = false) String docType,
+            @RequestParam(name = "fromDate", required = false) String fromDate,
+            @RequestParam(name = "toDate", required = false) String toDate,
+            @RequestParam(name = "useSynonyms", defaultValue = "true") boolean useSynonyms
+    ) {
+        return searchService.getFacets(q, subdomain, docType, fromDate, toDate, useSynonyms);
     }
 
     @GetMapping("/suggest")

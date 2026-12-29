@@ -245,6 +245,49 @@ class SearchControllerTest {
     }
 
     @Test
+    void returnsCrossFilteredFacetsCounts() throws Exception {
+        mockMvc.perform(get("/api/facets").param("subdomain", "ctsv.hust.edu.vn"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.subdomains.length()").value(3))
+                .andExpect(jsonPath("$.docTypes.length()").value(1))
+                .andExpect(jsonPath("$.docTypes[0].value").value("html"))
+                .andExpect(jsonPath("$.docTypes[0].count").value(1));
+
+        mockMvc.perform(get("/api/facets").param("docType", "pdf"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.subdomains.length()").value(1))
+                .andExpect(jsonPath("$.subdomains[0].value").value("ts.hust.edu.vn"))
+                .andExpect(jsonPath("$.subdomains[0].count").value(1))
+                .andExpect(jsonPath("$.docTypes.length()").value(2))
+                .andExpect(jsonPath("$.docTypes[0].value").value("html"))
+                .andExpect(jsonPath("$.docTypes[0].count").value(2))
+                .andExpect(jsonPath("$.docTypes[1].value").value("pdf"))
+                .andExpect(jsonPath("$.docTypes[1].count").value(1));
+
+        mockMvc.perform(get("/api/facets").param("q", "học bổng bách khoa"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.subdomains.length()").value(2))
+                .andExpect(jsonPath("$.subdomains[0].value").value("ctsv.hust.edu.vn"))
+                .andExpect(jsonPath("$.subdomains[0].count").value(1))
+                .andExpect(jsonPath("$.subdomains[1].value").value("soict.hust.edu.vn"))
+                .andExpect(jsonPath("$.subdomains[1].count").value(1))
+                .andExpect(jsonPath("$.docTypes.length()").value(1))
+                .andExpect(jsonPath("$.docTypes[0].value").value("html"))
+                .andExpect(jsonPath("$.docTypes[0].count").value(2));
+
+        mockMvc.perform(get("/api/facets")
+                        .param("fromDate", "2025-01-01")
+                        .param("toDate", "2025-12-31"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.subdomains.length()").value(2))
+                .andExpect(jsonPath("$.docTypes.length()").value(2))
+                .andExpect(jsonPath("$.docTypes[0].value").value("html"))
+                .andExpect(jsonPath("$.docTypes[0].count").value(1))
+                .andExpect(jsonPath("$.docTypes[1].value").value("pdf"))
+                .andExpect(jsonPath("$.docTypes[1].count").value(1));
+    }
+
+    @Test
     void fallsBackGracefullyWhenTokenizerTimesOut() throws Exception {
         TOKENIZE_DELAY_MS.set(600);
 

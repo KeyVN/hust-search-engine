@@ -13,13 +13,19 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DisjunctionMaxQuery;
+import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopScoreDocCollectorManager;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
@@ -159,24 +165,35 @@ public class SearchService {
         return params;
     }
 
-    public SearchResponse search(
-            String q,
-            String subdomain,
-            String docType,
-            String fromDate,
-            String toDate,
-            int page,
-            int size,
-            boolean useSynonyms,
-            boolean usePrf,
-            int prfK,
-            int prfM,
-            boolean debug
+    private record PreparedQuery(
+            ParsedQuery parsed,
+            List<TokenizedQuery> phraseTokenized,
+            TokenizedQuery tokenized,
+            List<String> rawUnquotedTokens,
+            List<String> rawUnquotedAscii,
+            List<String> queryTokens,
+            List<String> asciiTokens,
+            List<String> debugQueryTokens,
+            List<String> debugAsciiTokens,
+            List<String> expandedSynonyms,
+            boolean hasQuotedInput,
+            boolean hasQuotedPhrases,
+            boolean hasUnquotedTerms,
+            boolean hasQueryTerms
     ) {
-        long startNanos = System.nanoTime();
-        int safePage = Math.max(0, page);
-        int safeSize = Math.max(1, Math.min(50, size));
+        Query buildBaseTextQuery(SearchService service, boolean useSynonyms, boolean relaxedFallback) {
+            return service.buildFullTextQuery(
+                    phraseTokenized, rawUnquotedTokens, rawUnquotedAscii, queryTokens, asciiTokens,
+                    useSynonyms, relaxedFallback, hasQuotedInput
+            );
+        }
 
+        int activeConceptCount() {
+            return Math.min(MAX_QUERY_TERMS, Math.max(queryTokens.size(), asciiTokens.size()));
+        }
+    }
+
+    private PreparedQuery prepareQuery(String q, boolean useSynonyms) {
         ParsedQuery parsed = parseQuotedPhrases(q);
         List<TokenizedQuery> phraseTokenized = new ArrayList<>(parsed.quotedPhrases().size());
         for (String phrase : parsed.quotedPhrases()) {
@@ -219,23 +236,58 @@ public class SearchService {
         boolean hasUnquotedTerms = !queryTokens.isEmpty() || !asciiTokens.isEmpty();
         boolean hasQueryTerms = hasQuotedInput || hasQuotedPhrases || hasUnquotedTerms;
 
-        Query strictBaseTextQuery = buildFullTextQuery(
-                phraseTokenized, rawUnquotedTokens, rawUnquotedAscii, queryTokens, asciiTokens,
-                useSynonyms, false, hasQuotedInput
+        return new PreparedQuery(
+                parsed,
+                phraseTokenized,
+                tokenized,
+                rawUnquotedTokens,
+                rawUnquotedAscii,
+                queryTokens,
+                asciiTokens,
+                debugQueryTokens,
+                debugAsciiTokens,
+                expandedSynonyms,
+                hasQuotedInput,
+                hasQuotedPhrases,
+                hasUnquotedTerms,
+                hasQueryTerms
         );
-        Query strictRankedPass1 = applyHubPreference(strictBaseTextQuery, hasQueryTerms);
+    }
+
+    public SearchResponse search(
+            String q,
+            String subdomain,
+            String docType,
+            String fromDate,
+            String toDate,
+            int page,
+            int size,
+            boolean useSynonyms,
+            boolean usePrf,
+            int prfK,
+            int prfM,
+            boolean debug
+    ) {
+        long startNanos = System.nanoTime();
+        int safePage = Math.max(0, page);
+        int safeSize = Math.max(1, Math.min(50, size));
+
+        PreparedQuery prepared = prepareQuery(q, useSynonyms);
+
+        Query strictBaseTextQuery = prepared.buildBaseTextQuery(this, useSynonyms, false);
+        Query strictRankedPass1 = applyHubPreference(strictBaseTextQuery, prepared.hasQueryTerms());
         Query strictPass1Query = applyFilters(strictRankedPass1, subdomain, docType, fromDate, toDate);
 
-        boolean runPrf = usePrf && (hasQuotedPhrases || hasUnquotedTerms);
+        boolean runPrf = usePrf && (prepared.hasQuotedPhrases() || prepared.hasUnquotedTerms());
         int safeK = prfService.clampK(prfK);
         int safeM = prfService.clampM(prfM);
 
-        List<String> finalHighlightSeedTokens = debugQueryTokens;
-        List<String> finalHighlightSeedAscii = debugAsciiTokens;
-        if (hasQuotedPhrases && hasUnquotedTerms) {
-            List<String> mergedTok = new ArrayList<>(debugQueryTokens);
-            List<String> mergedAsc = new ArrayList<>(debugAsciiTokens);
-            for (TokenizedQuery pt : phraseTokenized) {
+        List<String> finalHighlightSeedTokens = prepared.debugQueryTokens();
+        List<String> finalHighlightSeedAscii = prepared.debugAsciiTokens();
+        if (prepared.hasQuotedPhrases() && prepared.hasUnquotedTerms()) {
+            List<String> mergedTok = new ArrayList<>(prepared.debugQueryTokens());
+            List<String> mergedAsc = new ArrayList<>(prepared.debugAsciiTokens());
+            for (TokenizedQuery pt : prepared.phraseTokenized()) {
                 mergedTok.addAll(filterStopwordsOrKeep(lowercaseNonBlank(pt.tokens()), false));
                 mergedAsc.addAll(filterStopwordsOrKeep(lowercaseNonBlank(pt.asciiTokens()), true));
             }
@@ -244,8 +296,8 @@ public class SearchService {
         }
         final List<String> hlTokens = finalHighlightSeedTokens;
         final List<String> hlAscii = finalHighlightSeedAscii;
-        final boolean anyFallback = tokenized.fallback()
-                || phraseTokenized.stream().anyMatch(TokenizedQuery::fallback);
+        final boolean anyFallback = prepared.tokenized().fallback()
+                || prepared.phraseTokenized().stream().anyMatch(TokenizedQuery::fallback);
 
         return indexService.executeWithSearcher(searcher -> {
             int fetchCount = Math.max(1, (safePage + 1) * safeSize);
@@ -253,19 +305,16 @@ public class SearchService {
 
             Query activeBaseTextQuery = strictBaseTextQuery;
             Query activePass1Query = strictPass1Query;
-            TopDocs pass1Docs = searcher.search(activePass1Query, pass1Fetch);
+            TopDocs pass1Docs = searchExactHits(searcher, activePass1Query, pass1Fetch);
 
             // Automatic relaxed fallback when strict minimumShouldMatch yields 0 hits
-            int activeConceptCount = Math.min(MAX_QUERY_TERMS, Math.max(queryTokens.size(), asciiTokens.size()));
-            if (pass1Docs.totalHits.value() == 0 && hasUnquotedTerms
+            int activeConceptCount = prepared.activeConceptCount();
+            if (pass1Docs.totalHits.value() == 0 && prepared.hasUnquotedTerms()
                     && computeMinShouldMatch(activeConceptCount) > 1) {
-                activeBaseTextQuery = buildFullTextQuery(
-                        phraseTokenized, rawUnquotedTokens, rawUnquotedAscii, queryTokens, asciiTokens,
-                        useSynonyms, true, hasQuotedInput
-                );
-                Query relaxedRanked = applyHubPreference(activeBaseTextQuery, hasQueryTerms);
+                activeBaseTextQuery = prepared.buildBaseTextQuery(this, useSynonyms, true);
+                Query relaxedRanked = applyHubPreference(activeBaseTextQuery, prepared.hasQueryTerms());
                 activePass1Query = applyFilters(relaxedRanked, subdomain, docType, fromDate, toDate);
-                pass1Docs = searcher.search(activePass1Query, pass1Fetch);
+                pass1Docs = searchExactHits(searcher, activePass1Query, pass1Fetch);
             }
 
             List<String> prfTerms = List.of();
@@ -281,15 +330,15 @@ public class SearchService {
                             safeM,
                             hlTokens,
                             hlAscii,
-                            expandedSynonyms
+                            prepared.expandedSynonyms()
                     );
                 }
                 if (!weightedPrf.isEmpty()) {
                     prfTerms = weightedPrf.stream().map(PrfService.WeightedTerm::term).toList();
                     Query pass2TextQuery = appendWeightedPrfTerms(activeBaseTextQuery, weightedPrf);
-                    Query rankedPass2 = applyHubPreference(pass2TextQuery, hasQueryTerms);
+                    Query rankedPass2 = applyHubPreference(pass2TextQuery, prepared.hasQueryTerms());
                     Query pass2Query = applyFilters(rankedPass2, subdomain, docType, fromDate, toDate);
-                    finalTopDocs = searcher.search(pass2Query, fetchCount);
+                    finalTopDocs = searchExactHits(searcher, pass2Query, fetchCount);
                 } else {
                     finalTopDocs = pass1Docs;
                 }
@@ -297,7 +346,7 @@ public class SearchService {
                 finalTopDocs = pass1Docs;
             }
 
-            List<String> highlightTerms = collectHighlightTerms(hlTokens, hlAscii, expandedSynonyms, prfTerms);
+            List<String> highlightTerms = collectHighlightTerms(hlTokens, hlAscii, prepared.expandedSynonyms(), prfTerms);
             long totalHits = finalTopDocs.totalHits.value();
 
             int startIdx = safePage * safeSize;
@@ -314,9 +363,9 @@ public class SearchService {
             long tookMs = (System.nanoTime() - startNanos) / 1_000_000L;
             SearchResponse.SearchDebugInfo debugInfo = debug
                     ? new SearchResponse.SearchDebugInfo(
-                    tokenized.segmented(),
-                    tokenized.ascii(),
-                    expandedSynonyms,
+                    prepared.tokenized().segmented(),
+                    prepared.tokenized().ascii(),
+                    prepared.expandedSynonyms(),
                     prfTerms,
                     anyFallback,
                     FIELD_BOOSTS
@@ -325,6 +374,10 @@ public class SearchService {
 
             return new SearchResponse(totalHits, safePage, safeSize, tookMs, items, debugInfo);
         });
+    }
+
+    private static TopDocs searchExactHits(IndexSearcher searcher, Query query, int fetchCount) throws IOException {
+        return searcher.search(query, new TopScoreDocCollectorManager(fetchCount, Integer.MAX_VALUE));
     }
 
     public FacetsResponse getFacets() {
@@ -337,6 +390,66 @@ public class SearchService {
                 Bits liveDocs = reader.getLiveDocs();
                 accumulateSortedDocValues(reader, liveDocs, LuceneSchema.SUBDOMAIN, subdomainCounts);
                 accumulateSortedDocValues(reader, liveDocs, LuceneSchema.DOC_TYPE, docTypeCounts);
+            }
+
+            return new FacetsResponse(
+                    toSortedBuckets(subdomainCounts),
+                    toSortedBuckets(docTypeCounts)
+            );
+        });
+    }
+
+    public FacetsResponse getFacets(
+            String q,
+            String subdomain,
+            String docType,
+            String fromDate,
+            String toDate,
+            boolean useSynonyms
+    ) {
+        boolean hasQuery = q != null && !q.isBlank();
+        boolean hasSubdomain = subdomain != null && !subdomain.isBlank();
+        boolean hasDocType = docType != null && !docType.isBlank();
+        boolean hasFromDate = fromDate != null && !fromDate.isBlank();
+        boolean hasToDate = toDate != null && !toDate.isBlank();
+
+        if (!hasQuery && !hasSubdomain && !hasDocType && !hasFromDate && !hasToDate) {
+            return getFacets();
+        }
+
+        // Validate date parameters eagerly so invalid dates still return HTTP 400.
+        parseDateBound(fromDate, false);
+        parseDateBound(toDate, true);
+
+        final PreparedQuery prepared = hasQuery ? prepareQuery(q, useSynonyms) : null;
+        final Query strictBaseTextQuery = prepared != null
+                ? prepared.buildBaseTextQuery(this, useSynonyms, false)
+                : new MatchAllDocsQuery();
+
+        return indexService.executeWithSearcher(searcher -> {
+            Query activeBaseTextQuery = strictBaseTextQuery;
+
+            if (prepared != null && prepared.hasUnquotedTerms()
+                    && computeMinShouldMatch(prepared.activeConceptCount()) > 1) {
+                Query strictFiltered = applyFilters(strictBaseTextQuery, subdomain, docType, fromDate, toDate);
+                TopDocs probe = searcher.search(strictFiltered, 1);
+                if (probe.totalHits.value() == 0) {
+                    activeBaseTextQuery = prepared.buildBaseTextQuery(this, useSynonyms, true);
+                }
+            }
+
+            Map<String, Long> subdomainCounts = new HashMap<>();
+            Map<String, Long> docTypeCounts = new HashMap<>();
+
+            if (!hasSubdomain && !hasDocType) {
+                Query combinedQuery = applyFilters(activeBaseTextQuery, null, null, fromDate, toDate);
+                accumulateMatchingDocValues(searcher, combinedQuery, subdomainCounts, docTypeCounts);
+            } else {
+                Query subdomainFacetQuery = applyFilters(activeBaseTextQuery, null, docType, fromDate, toDate);
+                accumulateMatchingDocValues(searcher, subdomainFacetQuery, subdomainCounts, null);
+
+                Query docTypeFacetQuery = applyFilters(activeBaseTextQuery, subdomain, null, fromDate, toDate);
+                accumulateMatchingDocValues(searcher, docTypeFacetQuery, null, docTypeCounts);
             }
 
             return new FacetsResponse(
@@ -1101,6 +1214,47 @@ public class SearchService {
         }
 
         return filtered.build();
+    }
+
+    private void accumulateMatchingDocValues(
+            IndexSearcher searcher,
+            Query query,
+            Map<String, Long> subdomainCounts,
+            Map<String, Long> docTypeCounts
+    ) throws IOException {
+        Query rewritten = searcher.rewrite(query);
+        Weight weight = searcher.createWeight(rewritten, ScoreMode.COMPLETE_NO_SCORES, 1.0f);
+
+        for (LeafReaderContext leafContext : searcher.getIndexReader().leaves()) {
+            Scorer scorer = weight.scorer(leafContext);
+            if (scorer == null) {
+                continue;
+            }
+            LeafReader reader = leafContext.reader();
+            Bits liveDocs = reader.getLiveDocs();
+            SortedDocValues subDv = subdomainCounts != null ? reader.getSortedDocValues(LuceneSchema.SUBDOMAIN) : null;
+            SortedDocValues typeDv = docTypeCounts != null ? reader.getSortedDocValues(LuceneSchema.DOC_TYPE) : null;
+
+            DocIdSetIterator it = scorer.iterator();
+            int docId;
+            while ((docId = it.nextDoc()) != DocIdSetIterator.NO_MORE_DOCS) {
+                if (liveDocs != null && !liveDocs.get(docId)) {
+                    continue;
+                }
+                if (subDv != null && subDv.advanceExact(docId)) {
+                    String value = subDv.lookupOrd(subDv.ordValue()).utf8ToString();
+                    if (!value.isBlank()) {
+                        subdomainCounts.merge(value, 1L, Long::sum);
+                    }
+                }
+                if (typeDv != null && typeDv.advanceExact(docId)) {
+                    String value = typeDv.lookupOrd(typeDv.ordValue()).utf8ToString();
+                    if (!value.isBlank()) {
+                        docTypeCounts.merge(value, 1L, Long::sum);
+                    }
+                }
+            }
+        }
     }
 
     private void accumulateSortedDocValues(

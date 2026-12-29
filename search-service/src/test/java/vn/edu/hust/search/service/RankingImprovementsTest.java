@@ -519,4 +519,28 @@ class RankingImprovementsTest {
                 List.of("hóa_học", "scls"),
                 List.of("hoa_hoc", "scls"))).isFalse();
     }
+
+    @Test
+    void returnsExactTotalHitsAboveOneThousandWithoutLowerBoundCap() {
+        List<BatchDocumentItem> batch = new java.util.ArrayList<>(1050);
+        for (int i = 0; i < 1050; i++) {
+            batch.add(doc(
+                    "bulk-" + i,
+                    "https://hust.edu.vn/bulk/" + i,
+                    "tài_liệu " + i,
+                    "tai_lieu " + i,
+                    "giới_thiệu " + i,
+                    "gioi_thieu " + i,
+                    "nội_dung thông_báo số " + i,
+                    "noi_dung thong_bao so " + i
+            ));
+        }
+        indexService.upsertBatch(batch);
+
+        SearchResponse resp = searchService.search("", null, null, null, null,
+                0, 10, false, false, 5, 5, false);
+
+        assertThat(resp.totalHits()).isEqualTo(1050L);
+        assertThat(resp.items()).hasSize(10);
+    }
 }
