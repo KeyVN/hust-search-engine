@@ -22,6 +22,10 @@ _Tránh dùng_: PDF ảnh, tệp lỗi, tệp chờ OCR
 Một lượt chạy định kỳ tăng trưởng nhằm phát hiện URL mới, kiểm tra nội dung thay đổi hoặc bị gỡ bỏ (404/410), và chỉ đồng bộ phần chênh lệch sang chỉ mục tìm kiếm.
 _Tránh dùng_: Quét lại toàn bộ, tác vụ đồng bộ
 
+**Cổng kiểm duyệt nội dung (Content Moderation Gate)**:
+Cơ chế sàng lọc 2 tầng (chặn sớm theo URL/anchor và chấm điểm trọng số nội dung có giảm điểm ngữ cảnh học thuật) phân loại Tài liệu thu thập thành `APPROVED`, `QUARANTINED`, hoặc `REJECTED` để ngăn SEO spam và trang lỗi lọt vào chỉ mục tìm kiếm lẫn đồ thị liên kết.
+_Tránh dùng_: Bộ lọc từ cấm, xóa thủ công
+
 ### Xử lý ngôn ngữ tiếng Việt
 
 **Văn bản đã tách từ (Segmented Text)**:

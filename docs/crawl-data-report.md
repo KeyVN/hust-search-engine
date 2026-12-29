@@ -183,7 +183,7 @@ Bảng dưới đây tóm tắt các cải tiến kỹ thuật đã trực tiế
 | --- | --- | --- | --- |
 | **URL bị bỏ qua** | Bị kẹt ở trạng thái giữ chỗ (`LEASED`) cho tới khi hết hạn | Phát tín hiệu `SKIPPED` ngay lập tức (`1.105` URL) | Giải phóng luồng worker tức thì, không lãng phí thời gian chờ |
 | **Nhiều tên miền con dùng chung IP** | Tải sitemap dồn dập dễ gặp lỗi `429` hoặc timeout | Điều tiết tốc độ theo địa chỉ IP thực (IP-throttle) | Giữ tỷ lệ lỗi `FAILED` ở mức rất thấp: **0,40%** (`90 / 22.237`) |
-| **Trang lỗi mềm & dữ liệu nhiễu** | Dễ lọt trang 404 trả mã HTTP 200, trang login/in ấn, tiêu đề PDF thô | Lọc URL rác + phát hiện soft-404 + chuẩn hóa tiêu đề Tika | Toàn bộ **4.113** tài liệu đều sạch, dài trung bình **5.846 ký tự** |
+| **Trang lỗi mềm & dữ liệu nhiễu** | Dễ lọt trang 404 trả mã HTTP 200, trang login/in ấn, tiêu đề PDF thô | Lọc URL rác + phát hiện soft-404 + chuẩn hóa tiêu đề Tika | **4.113** tài liệu giai đoạn đầu đạt chuẩn trích xuất HTML/Tika, dài trung bình **5.846 ký tự** *(trước bước kiểm duyệt spam ở Mục 9)* |
 | **Cân bằng tải & bộ nhớ** | Một host lớn dễ chiếm hết lượt; Playwright có nguy cơ tăng RAM mạnh | Chia lượt công bằng bằng `FOR UPDATE SKIP LOCKED` + giám sát RAM | Top 16 tên miền con đạt đều `176–216` trang; RAM ổn định ở **269 MiB** |
 
 ---

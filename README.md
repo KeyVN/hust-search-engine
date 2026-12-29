@@ -42,8 +42,9 @@ Hệ thống vận hành gồm 4 dịch vụ Docker Compose:
 │   ├── adr/                     # Hồ sơ Quyết định Kiến trúc (ADR-0001, ADR-0002)
 │   ├── diagrams/                # 3 sơ đồ kiến trúc & triển khai tương tác (Archify standalone HTML)
 │   ├── crawl-data-report.md     # Báo cáo thống kê dữ liệu thu thập thật (5,087 docs sạch / 56 subdomain)
+│   ├── system-metrics-summary.md # Bảng tổng hợp số liệu dữ liệu, kiểm duyệt & benchmark IR
 │   ├── presentation-outline.md  # Dàn ý 12 slide thuyết trình bảo vệ đồ án
-│   └── demo-script.md           # Kịch bản demo 6 truy vấn sống & hướng dẫn chia sẻ mạng LAN
+│   └── demo-script.md           # Kịch bản demo 7 truy vấn sống & hướng dẫn chia sẻ mạng LAN
 ├── docker-compose.yml           # Điều phối 4 dịch vụ và 3 Docker volumes
 ├── .env.example                 # Mẫu biến môi trường
 ├── AGENTS.md                    # Quy chuẩn làm việc cho agent
@@ -130,6 +131,16 @@ docker compose exec crawler-nlp python -m crawler_nlp.build_synonyms --output /s
 curl.exe -sS -X POST -H "X-Internal-Api-Key: changeme_internal_api_key" http://127.0.0.1:18080/internal/synonyms/reload
 ```
 
+### 4.4. Kiểm duyệt nội dung & hậu kiểm link xấu (`crawler_nlp.moderate_docs`)
+
+```powershell
+# Quét chỉ đọc toàn bộ kho tài liệu và hàng đợi frontier (không sửa dữ liệu)
+docker compose exec crawler-nlp python -m crawler_nlp.moderate_docs --dry-run
+
+# Áp dụng thực tế: cập nhật PostgreSQL, xóa liên kết xấu 2 chiều, skip frontier và gỡ khỏi Lucene 10
+docker compose exec crawler-nlp python -m crawler_nlp.moderate_docs --apply
+```
+
 ---
 
 ## 5. Kho lưu trữ dữ liệu (3 Docker Volumes)
@@ -210,7 +221,7 @@ python evaluation/run_eval.py --base-url http://127.0.0.1:18080 --output-md eval
 - [docs/crawl-data-report.md](docs/crawl-data-report.md) — Báo cáo thống kê đầy đủ dữ liệu thu thập thật (`5.087` docs sạch, `56` subdomain, `426` PDF, `119.806` liên kết sạch, `181` tài liệu xấu bị chặn).
 - [docs/system-metrics-summary.md](docs/system-metrics-summary.md) — Bảng tổng hợp số liệu dữ liệu, kiểm duyệt và benchmark IR (`qrels_live.json` + `qrels.json`).
 - [docs/presentation-outline.md](docs/presentation-outline.md) — Dàn ý 12 slide thuyết trình trọn vẹn cho hệ thống Crawler/NLP và Search/IR.
-- [docs/demo-script.md](docs/demo-script.md) — Kịch bản demo 6 truy vấn sống và hướng dẫn mở Windows Firewall chia sẻ mạng LAN.
+- [docs/demo-script.md](docs/demo-script.md) — Kịch bản demo 7 truy vấn sống và hướng dẫn mở Windows Firewall chia sẻ mạng LAN.
 - [evaluation/REPORT_LIVE.md](evaluation/REPORT_LIVE.md) & [evaluation/REPORT.md](evaluation/REPORT.md) — Báo cáo đánh giá IR trên bộ TREC Blind Pooling (`100%` độ phủ) và tập lịch sử `qrels.json`.
 - [AGENTS.md](AGENTS.md) & [GLOSSARY.md](GLOSSARY.md) — Quy chuẩn dự án và bảng thuật ngữ miền.
 - [docs/adr/0001-hybrid-lucene10-pyvi-architecture.md](docs/adr/0001-hybrid-lucene10-pyvi-architecture.md) & [docs/adr/0002-service-contracts-postgres-and-prf.md](docs/adr/0002-service-contracts-postgres-and-prf.md) — Hồ sơ Quyết định Kiến trúc.
